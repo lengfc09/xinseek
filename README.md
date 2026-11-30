@@ -2,6 +2,12 @@
 
 Unofficial DeepSeek macOS desktop client built with [MyGo](https://github.com/egoist/mygo) — the free DeepSeek web app wrapped in a native window with a full-window Liquid Glass interface.
 
+<p align="center">
+  <img src="docs/screenshot-dark.png" width="48%" alt="Dark mode — full-window Liquid Glass">
+  <img src="docs/screenshot-light.png" width="48%" alt="Light mode — full-window Liquid Glass">
+</p>
+<p align="center"><i>Full-window Liquid Glass, dark and light appearance — the desktop shows right through the page.</i></p>
+
 ## Features
 
 - **Full-window Liquid Glass** — the page floats on macOS window glass; page backgrounds fade proportionally with an adjustable **glass strength** slider (0% = original solid look, 100% = full glass)
