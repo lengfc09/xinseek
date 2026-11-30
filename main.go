@@ -1236,7 +1236,19 @@ func (a *app) startWindow() {
 	lastURL := state.URL
 	stateMu.Unlock()
 
-	a.win = mygo.NewWindow(mygo.WindowOptions{
+	// 窗口玻璃模式：macOS 默认整窗玻璃（Transparent + VibrancyGlass）。
+	// Windows 默认保守模式——Transparent+Vibrancy 的窗口与 WebView2 的
+	// 组合在两台真机上引擎都无法就绪。DEEPSEEK_GLASS_WINDOW=full|transparent
+	// 可切回玻璃窗口做实验。
+	glassMode := "full"
+	if runtime.GOOS == "windows" {
+		glassMode = "safe"
+		if v := os.Getenv("DEEPSEEK_GLASS_WINDOW"); v != "" {
+			glassMode = v
+		}
+	}
+	log.Printf("窗口玻璃模式: %s", glassMode)
+	wopts := mygo.WindowOptions{
 		Title:             appTitle,
 		Width:             1180,
 		Height:            760,
@@ -1246,11 +1258,14 @@ func (a *app) startWindow() {
 		TitleBarStyle:     mygo.TitleBarHiddenInset,
 		TitleBarHeight:    titleBarH,
 		HideWindowButtons: true, // 连红绿灯一起隐藏：纯内容窗口
-		Transparent:       true,
-		Vibrancy:          mygo.VibrancyGlass,
+		Transparent:       glassMode != "safe",
 		AlwaysOnTop:       alwaysOnTop,
 		Content:           ui.View(a.view),
-	})
+	}
+	if glassMode == "full" {
+		wopts.Vibrancy = mygo.VibrancyGlass
+	}
+	a.win = mygo.NewWindow(wopts)
 	a.loading = true // 页面就绪前显示载入提示
 	// 兜底：15 秒后无论如何撤下载入提示；页面仍未就绪时亮出诊断信息。
 	// Eval 可能永远不返回（WebView2 引擎未就绪），限时等待，绝不把
@@ -1315,15 +1330,20 @@ func (a *app) startWindow() {
 		parts = append(parts, glassDebugScript)
 	}
 	preload := strings.Join(parts, ";\n")
-	wv, err := a.win.NewWebView(mygo.WebViewOptions{
-		URL:             startURL,
-		Transparent:     true,
-		BackgroundColor: "transparent", // 页面绘制前的兜底底色也透明
+	wvo := mygo.WebViewOptions{
+		URL:         startURL,
+		Transparent: glassMode != "safe",
 		Page: mygo.PageOptions{
 			UserAgent:     pageUserAgent(),
 			PreloadScript: preload,
 		},
-	})
+	}
+	if glassMode == "safe" {
+		wvo.BackgroundColor = "white" // 保守模式：不透明底色
+	} else {
+		wvo.BackgroundColor = "transparent" // 页面绘制前的兜底底色也透明
+	}
+	wv, err := a.win.NewWebView(wvo)
 	if err != nil {
 		log.Printf("创建 webview 失败: %v", err)
 		a.loading = false
