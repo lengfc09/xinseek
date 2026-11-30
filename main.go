@@ -330,6 +330,7 @@ const glassScript = `(function () {
     for (var i = 0; i < els.length; i++) {
       try {
         var el = els[i];
+        if (el === document.__mygoGlassVeil) continue; // 自家层不参与渐变
         var r = el.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) continue;
         var cs = getComputedStyle(el);
@@ -642,6 +643,7 @@ const glassScript = `(function () {
   function processOne(el) {
     el.__mygoDirty = false;
     if (!el.isConnected) return;
+    if (el === document.__mygoGlassVeil) return; // 磨砂底是自家层，不参与渐变
     var r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0) return;
     el.removeAttribute('data-mygo-pb');
@@ -689,6 +691,20 @@ const glassScript = `(function () {
     if (!painted) return;
     fade(el, r, inOverlay);
   }
+  // pruneStats 把已脱离 DOM 的元素贡献从磨砂底取色里减掉：SPA 替换骨架
+  // 时旧元素不会走 restore，不清理会让统计漂向骨架色。
+  function pruneStats() {
+    for (var i = 0; i < touched.length; i++) {
+      var el = touched[i];
+      if (!el.isConnected && el.__mygoStatW) {
+        stats.wsum -= el.__mygoStatW;
+        stats.rsum -= el.__mygoStatR;
+        stats.gsum -= el.__mygoStatG;
+        stats.bsum -= el.__mygoStatB;
+        el.__mygoStatW = 0;
+      }
+    }
+  }
   function processQueue() {
     if (strength <= 0) {
       for (var q = 0; q < dirtyQueue.length; q++) {
@@ -715,6 +731,10 @@ const glassScript = `(function () {
     if (overflow) setTimeout(processQueue, 120);
     clearWriting();
     rebuildPseudo();
+    // 增量刷新后磨砂底必须跟着更新：启动时全扫发生在骨架屏上，SPA 长出
+    // 真界面后颜色只在增量里出现——不更新就停在骨架色，直到下次拖滑块。
+    pruneStats();
+    updateVeil();
   }
   var queueT = 0;
   new MutationObserver(function (muts) {
@@ -1659,6 +1679,10 @@ func (a *app) startWindow() {
 			res, err := p.Eval(`JSON.stringify((() => { const c = document.querySelector('[data-mygo-composer]'); const sc = window.__mygoScrollEl; const dist = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight : document.documentElement.scrollHeight - window.scrollY - window.innerHeight; return {compact: document.documentElement.hasAttribute('data-mygo-compact'), h: c ? Math.round(c.getBoundingClientRect().height) : -1, dist: Math.round(dist)}; })())`)
 			log.Printf("GLASS_COMPACT_%s: err=%v res=%v", tag, err, res)
 		}
+		time.AfterFunc(15*time.Second, func() {
+			res, err := p.Eval(`JSON.stringify((() => { const v = document.getElementById('__mygo-veil'); return {faded: (window.__mygoGlassStats||{}).faded, veilOp: v ? v.style.opacity : '', veilCol: v ? v.style.backgroundColor : '', strength: window.__mygoGlassInit}; })())`)
+			log.Printf("GLASS_STARTUP: err=%v res=%v", err, res)
+		})
 		time.AfterFunc(18*time.Second, func() {
 			_, _ = p.Eval(`(function(){ const sc = document.querySelector('.ds-virtual-list') || document.scrollingElement; sc.scrollTop = 400; window.scrollTo(0, 400); })()`)
 		})
