@@ -96,6 +96,35 @@ const glassScript = `(function () {
     if (el.__mygoImgInline) el.style.setProperty('background-image', el.__mygoImgInline);
     else el.style.removeProperty('background-image');
   }
+  // 伪元素背景（气泡遮罩等，占主界面观感的大头）写不了内联样式：
+  // 按颜色生成样式表规则（data 属性选择器），alpha 同样按（1-强度）
+  // 连续渐变。每轮先撤掉规则再读伪元素真实色，避免旧色自我固化。
+  var pseudoStyle = document.createElement('style');
+  (document.head || document.documentElement).appendChild(pseudoStyle);
+  var pseudoB = {}, pseudoA = {}; // 色值 -> {i, c}
+  function pseudoId(map, colorStr) {
+    var c = parseRGBA(colorStr);
+    if (!c) return -1;
+    var key = c.join(',');
+    if (!map[key]) map[key] = {i: Object.keys(map).length, c: c};
+    return map[key].i;
+  }
+  function rebuildPseudo() {
+    var rules = [];
+    var k = 1 - strength;
+    for (var key in pseudoB) {
+      var e = pseudoB[key], c = e.c;
+      rules.push('[data-mygo-pb="' + e.i + '"]::before { background-color: rgba(' +
+        c[0] + ',' + c[1] + ',' + c[2] + ',' + (c[3] * k).toFixed(3) + ') !important; }');
+    }
+    for (var key in pseudoA) {
+      var e = pseudoA[key], c = e.c;
+      rules.push('[data-mygo-pa="' + e.i + '"]::after { background-color: rgba(' +
+        c[0] + ',' + c[1] + ',' + c[2] + ',' + (c[3] * k).toFixed(3) + ') !important; }');
+    }
+    pseudoStyle.textContent = rules.join('\n');
+    pseudoStyle.disabled = strength <= 0;
+  }
   // fade 把元素底色按（1 - 强度）渐变。每轮先撤掉上一次的内联覆盖、
   // 重新读主题的真实底色再渐变——否则系统主题切换后，getComputedStyle
   // 读回的是我们自己写入的旧颜色并自我固化，背景永远停在旧主题。
@@ -112,9 +141,12 @@ const glassScript = `(function () {
     var cs = getComputedStyle(el);
     var rgba = parseRGBA(cs.backgroundColor);
     if (rgba) {
+      // 「条状物」（高≤64px 且宽≥45% 屏宽）与吸顶条是遮罩型底色，
+      // 用 k³ 快速淡出（仍有中间态，只是消失得更快）；普通元素按
+      // （原 alpha × k）连续渐变。
       var bar = r.height <= 64 && r.width >= 0.45 * window.innerWidth;
-      var mask = bar || cs.position === 'sticky' || cs.position === 'fixed';
-      var a = mask ? 0 : rgba[3] * k;
+      var chrome = bar || cs.position === 'sticky';
+      var a = chrome ? rgba[3] * k * k * k : rgba[3] * k;
       el.style.setProperty('background-color',
         'rgba(' + rgba[0] + ',' + rgba[1] + ',' + rgba[2] + ',' +
         a.toFixed(3) + ')', 'important');
@@ -132,14 +164,29 @@ const glassScript = `(function () {
       for (var i = 0; i < touched.length; i++) restore(touched[i]);
       touched = [];
       stats.faded = 0;
+      rebuildPseudo();
       return;
     }
+    pseudoStyle.textContent = ''; // 撤掉规则，读到伪元素的主题真实色
     var els = document.querySelectorAll('html, body, body *');
     for (var i = 0; i < els.length; i++) {
       try {
         var el = els[i];
         var r = el.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) continue;
+        // 伪元素背景：登记颜色、打 data 标记，规则在末尾统一生成。
+        var pb = getComputedStyle(el, '::before');
+        if (pb.content && pb.content !== 'none' && pb.backgroundColor &&
+            pb.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+          var ib = pseudoId(pseudoB, pb.backgroundColor);
+          if (ib >= 0) el.setAttribute('data-mygo-pb', ib);
+        }
+        var pa = getComputedStyle(el, '::after');
+        if (pa.content && pa.content !== 'none' && pa.backgroundColor &&
+            pa.backgroundColor !== 'rgba(0, 0, 0, 0)') {
+          var ia = pseudoId(pseudoA, pa.backgroundColor);
+          if (ia >= 0) el.setAttribute('data-mygo-pa', ia);
+        }
         var cs = getComputedStyle(el);
         var painted =
           (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
@@ -150,6 +197,7 @@ const glassScript = `(function () {
         if (!stats.err) stats.err = String(e);
       }
     }
+    rebuildPseudo();
   }
   function markDrag() {
     var bar = null;
@@ -180,9 +228,6 @@ const glassScript = `(function () {
         s.textContent = 'html::before, html::after,' +
           ' body::before, body::after { background: transparent !important;' +
           ' background-image: none !important; }' +
-          // 伪元素背景（气泡遮罩、hover 层、条带）无法内联渐变，
-          // 统一清零；背景图（图标）保留。
-          ' *::before, *::after { background-color: transparent !important; }' +
           // 滚动条轨道/角落清零，滑块给半透明，去掉白条痕迹。
           ' ::-webkit-scrollbar, ::-webkit-scrollbar-track,' +
           ' ::-webkit-scrollbar-corner { background: transparent !important; }' +
@@ -1045,6 +1090,10 @@ func (a *app) startWindow() {
 		time.AfterFunc(20*time.Second, func() {
 			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.5); const out = []; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width < 300 || r.height < 18) continue; const cs = getComputedStyle(el); const m = /rgba?\(([^)]+)\)/.exec(cs.backgroundColor || ''); const p = m ? m[1].split(',').map(Number) : []; const a = p.length > 3 ? p[3] : 1; const b = getComputedStyle(el, '::before'); const af = getComputedStyle(el, '::after'); const pb = b.backgroundColor !== 'rgba(0, 0, 0, 0)' || b.backgroundImage !== 'none' || af.backgroundColor !== 'rgba(0, 0, 0, 0)' || af.backgroundImage !== 'none'; const bd = cs.backdropFilter && cs.backdropFilter !== 'none'; if (a > 0.25 || pb || bd) { out.push({tag: el.tagName + '.' + String(el.className).slice(0, 20), text: (el.textContent || '').trim().slice(0, 10), a: +a.toFixed(2), pos: cs.position, bd: cs.backdropFilter.slice(0, 16), pbB: b.backgroundColor.slice(0, 20) + '/' + (b.backgroundImage !== 'none' ? 'img' : '-'), pbA: af.backgroundColor.slice(0, 20), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height)}); if (out.length >= 14) break; } } return JSON.stringify(out); })())`)
 			log.Printf("GLASS_BANDS: err=%v res=%v", err, res)
+		})
+		time.AfterFunc(23*time.Second, func() {
+			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.85); const out = []; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width < 300 || r.height < 18) continue; const cs = getComputedStyle(el); const m = /rgba?\(([^)]+)\)/.exec(cs.backgroundColor || ''); const p = m ? m[1].split(',').map(Number) : []; const a = p.length > 3 ? p[3] : 1; const pb = getComputedStyle(el, '::before'); const pm = /rgba?\(([^)]+)\)/.exec(pb.backgroundColor || ''); const pba = pm ? +((pm[1].split(',').map(Number))[3] ?? 1).toFixed(3) : 0; if (a > 0.02 || pba > 0.02) { out.push({tag: el.tagName + '.' + String(el.className).slice(0, 16), text: (el.textContent || '').trim().slice(0, 8), a: +a.toFixed(3), pbA: pba}); if (out.length >= 10) break; } } return JSON.stringify(out); })())`)
+			log.Printf("GLASS_K85: err=%v res=%v", err, res)
 		})
 	}
 
