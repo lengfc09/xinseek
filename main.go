@@ -25,6 +25,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1252,23 +1253,41 @@ func (a *app) startWindow() {
 	})
 	a.loading = true // 页面就绪前显示载入提示
 	// 兜底：15 秒后无论如何撤下载入提示；页面仍未就绪时亮出诊断信息。
+	// Eval 可能永远不返回（WebView2 引擎未就绪），限时等待，绝不把
+	// 诊断面板卡死在这里。
 	time.AfterFunc(15*time.Second, func() {
 		if a.loading {
 			a.loading = false
 			state := "webview 未创建"
 			if a.page != nil {
-				if res, err := a.page.Eval(`JSON.stringify({ready: document.readyState, url: location.href, title: document.title, bodyLen: document.body ? document.body.innerHTML.length : -1})`); err == nil {
-					state = fmt.Sprintf("%v", res)
-				} else {
-					state = "页面状态读取失败: " + err.Error()
+				ch := make(chan string, 1)
+				go func() {
+					if res, err := a.page.Eval(`JSON.stringify({ready: document.readyState, url: location.href, title: document.title, bodyLen: document.body ? document.body.innerHTML.length : -1})`); err == nil {
+						ch <- fmt.Sprintf("%v", res)
+					} else {
+						ch <- "页面状态读取失败: " + err.Error()
+					}
+				}()
+				select {
+				case s := <-ch:
+					state = s
+				case <-time.After(3 * time.Second):
+					state = "webview 引擎未就绪：页面操作 3 秒无响应"
 				}
 			}
-			a.loadErr = "页面在 15 秒内未就绪。\n诊断：" + state + "\n\n请检查网络后重开窗口重试；\n或把 exe 旁的 deepseek-debug.log 与\ndeepseek-screen-*.png 发回反馈。"
+			a.loadErr = "页面在 15 秒内未就绪。\n诊断：" + state + "\n\n若提示引擎未就绪，常见原因：\n1. WebView2 运行时被破坏：重装\n   winget install Microsoft.EdgeWebView2Runtime\n2. exe 所在目录无写权限：把程序放到桌面再试\n\n或把 exe 旁的 deepseek-debug.log 发回反馈。"
 			if a.win != nil && !a.win.IsDestroyed() {
 				a.win.Invalidate()
 			}
 		}
 	})
+	if runtime.GOOS == "windows" {
+		// 12 秒后看 msedgewebview2.exe 起没起：进程不在 = 运行时没拉起来。
+		time.AfterFunc(12*time.Second, func() {
+			out, err := exec.Command("tasklist", "/FI", "IMAGENAME eq msedgewebview2.exe").CombinedOutput()
+			log.Printf("msedgewebview2 进程检测: err=%v out=%s", err, strings.TrimSpace(string(out)))
+		})
+	}
 	// 启动恢复：上次在某个会话页时直接回到那里，否则进首页。
 	if runtime.GOOS == "windows" && !webview2Present() {
 		log.Printf("未检测到 WebView2 Runtime（EdgeWebView 目录不存在）")
@@ -1526,7 +1545,7 @@ func initFileLog() {
 		return
 	}
 	log.SetOutput(io.MultiWriter(lf, os.Stderr))
-	log.Printf("---- 启动 %s %s %s ----", appTitle, appVersion, runtime.GOOS)
+	log.Printf("---- 启动 %s %s %s/%s ----", appTitle, appVersion, runtime.GOOS, runtime.GOARCH)
 }
 
 // webview2Present 检测 WebView2 运行时是否还在：删除 Edge 的清理工具
@@ -1545,6 +1564,16 @@ func webview2Present() bool {
 
 func main() {
 	initFileLog()
+	if runtime.GOOS == "windows" && os.Getenv("WEBVIEW2_USER_DATA_FOLDER") == "" {
+		// WebView2 要一个可写的数据目录，默认位置可能无权限（如
+		// Program Files），引擎会静默不启动。显式指到 LOCALAPPDATA。
+		if la := os.Getenv("LOCALAPPDATA"); la != "" {
+			udf := filepath.Join(la, "DeepSeek", "WebView2")
+			_ = os.MkdirAll(udf, 0o755)
+			_ = os.Setenv("WEBVIEW2_USER_DATA_FOLDER", udf)
+			log.Printf("WebView2 数据目录: %s", udf)
+		}
+	}
 	a := &app{}
 	loadState()
 	mygo.App.SetMenu(a.menu())
