@@ -110,7 +110,9 @@ const glassScript = `(function () {
     return map[key].i;
   }
   function rebuildPseudo() {
-    var rules = [];
+    // 遮罩条宿主的伪元素底一并清零（data-mygo-pc 标记）。
+    var rules = ['[data-mygo-pc]::before, [data-mygo-pc]::after {' +
+      ' background-color: transparent !important; }'];
     var k = 1 - strength;
     for (var key in pseudoB) {
       var e = pseudoB[key], c = e.c;
@@ -142,11 +144,11 @@ const glassScript = `(function () {
     var rgba = parseRGBA(cs.backgroundColor);
     if (rgba) {
       // 「条状物」（高≤64px 且宽≥45% 屏宽）与吸顶条是遮罩型底色，
-      // 用 k³ 快速淡出（仍有中间态，只是消失得更快）；普通元素按
-      // （原 alpha × k）连续渐变。
+      // 彻底清零（渐变出来就是一条灰块）；普通元素按（原 alpha × k）
+      // 连续渐变。
       var bar = r.height <= 64 && r.width >= 0.45 * window.innerWidth;
       var chrome = bar || cs.position === 'sticky';
-      var a = chrome ? rgba[3] * k * k * k : rgba[3] * k;
+      var a = chrome ? 0 : rgba[3] * k;
       el.style.setProperty('background-color',
         'rgba(' + rgba[0] + ',' + rgba[1] + ',' + rgba[2] + ',' +
         a.toFixed(3) + ')', 'important');
@@ -174,20 +176,30 @@ const glassScript = `(function () {
         var el = els[i];
         var r = el.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) continue;
+        var cs = getComputedStyle(el);
+        // 遮罩条（高≤64px 且宽≥45% 屏宽、sticky）的伪元素底统一清零，
+        // 不走连续渐变——渐变出来仍是一条灰块。
+        var isChrome = (r.height <= 64 && r.width >= 0.45 * window.innerWidth) ||
+          cs.position === 'sticky';
         // 伪元素背景：登记颜色、打 data 标记，规则在末尾统一生成。
         var pb = getComputedStyle(el, '::before');
-        if (pb.content && pb.content !== 'none' && pb.backgroundColor &&
-            pb.backgroundColor !== 'rgba(0, 0, 0, 0)') {
-          var ib = pseudoId(pseudoB, pb.backgroundColor);
-          if (ib >= 0) el.setAttribute('data-mygo-pb', ib);
-        }
+        var pbPainted = pb.content && pb.content !== 'none' && pb.backgroundColor &&
+          pb.backgroundColor !== 'rgba(0, 0, 0, 0)';
         var pa = getComputedStyle(el, '::after');
-        if (pa.content && pa.content !== 'none' && pa.backgroundColor &&
-            pa.backgroundColor !== 'rgba(0, 0, 0, 0)') {
-          var ia = pseudoId(pseudoA, pa.backgroundColor);
-          if (ia >= 0) el.setAttribute('data-mygo-pa', ia);
+        var paPainted = pa.content && pa.content !== 'none' && pa.backgroundColor &&
+          pa.backgroundColor !== 'rgba(0, 0, 0, 0)';
+        if (isChrome) {
+          if (pbPainted || paPainted) el.setAttribute('data-mygo-pc', '');
+        } else {
+          if (pbPainted) {
+            var ib = pseudoId(pseudoB, pb.backgroundColor);
+            if (ib >= 0) el.setAttribute('data-mygo-pb', ib);
+          }
+          if (paPainted) {
+            var ia = pseudoId(pseudoA, pa.backgroundColor);
+            if (ia >= 0) el.setAttribute('data-mygo-pa', ia);
+          }
         }
-        var cs = getComputedStyle(el);
         var painted =
           (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
           (cs.backgroundImage && cs.backgroundImage !== 'none');
