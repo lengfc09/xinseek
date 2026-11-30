@@ -112,6 +112,7 @@ const glassScript = `(function () {
   function restore(el) {
     if (!el.__mygoTouched) return;
     el.__mygoTouched = false;
+    el.style.removeProperty('transition');
     if (el.__mygoBgInline) el.style.setProperty('background-color', el.__mygoBgInline);
     else el.style.removeProperty('background-color');
     if (el.__mygoImgInline) el.style.setProperty('background-image', el.__mygoImgInline);
@@ -161,7 +162,7 @@ const glassScript = `(function () {
   // 放大成大黑块。
   // 「条状物」（高≤64px 且宽≥45% 屏宽）与 sticky/fixed 同属遮罩，
   // 强度>0 时直接清零：它们的实底按比例渐变后仍是一条硬边深色带。
-  function fade(el, r) {
+  function fade(el, r, forceClear) {
     var k = 1 - strength;
     // 页面自己的行内样式（React inline style）会被我们的 setProperty 覆盖，
     // 必须缓存并在每轮恢复后再读真实底色——直接 removeProperty 会把行内
@@ -175,6 +176,9 @@ const glassScript = `(function () {
     touch(el);
     if (!ours && inlineNow) el.__mygoBgInline = inlineNow;
     if (!imgOurs && imgNow) el.__mygoImgInline = imgNow;
+    // 禁掉该元素的颜色过渡：主题切换/扫描改色必须瞬时到位，
+    // 否则每轮改色都触发页面自带的 300ms 渐变，呈现"一步一步"变色。
+    el.style.setProperty('transition', 'none', 'important');
     if (ours) {
       if (el.__mygoBgInline) el.style.setProperty('background-color', el.__mygoBgInline);
       else el.style.removeProperty('background-color');
@@ -191,7 +195,7 @@ const glassScript = `(function () {
       // 连续渐变。主界面的"实心度"大范围变化由磨砂底（__mygo-veil）
       // 承担，这里只做细节层的透明度。
       var bar = r.height <= 64 && r.width >= 0.45 * window.innerWidth;
-      var chrome = bar || cs.position === 'sticky';
+      var chrome = bar || cs.position === 'sticky' || forceClear;
       var a = chrome ? 0 : rgba[3] * k;
       // 面积加权累计「真表面」色（alpha≥0.8），供磨砂底取色（自动跟随
       // 页面深浅主题）；半透明遮罩（如全屏 0.4 黑纱）不参与，否则会把
@@ -237,9 +241,22 @@ const glassScript = `(function () {
         var r = el.getBoundingClientRect();
         if (r.width === 0 && r.height === 0) continue;
         var cs = getComputedStyle(el);
+        // 右缘定位浮层（多轮对话的定位轨/位置标签）：贴右缘的 fixed/absolute
+        // 容器整棵子树清零（标签/刻度多为 relative/static 后代）。
+        // 含按钮的子树（回到底部按钮等）不属于此类，保留。
+        var overlay = (cs.position === 'fixed' || cs.position === 'absolute') &&
+          r.right >= window.innerWidth - 340 &&
+          r.left >= window.innerWidth - 400 && r.width <= 320 &&
+          el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button' &&
+          !/(^|\s)ds-button/.test(el.className || '') &&
+          !el.querySelector('.ds-button, button, [role="button"]');
+        if (overlay) el.setAttribute('data-mygo-po', '');
+        // 浮层子树内的元素（含 relative/static 后代）也按遮罩清零：我们
+        // 写入的内联 !important 会压过样式表清零规则，必须在内联层解决。
+        var inOverlay = overlay || !!el.closest('[data-mygo-po]');
         // 遮罩条（高≤64px 且宽≥45% 屏宽、sticky）的伪元素底统一清零，
         // 不走连续渐变——渐变出来仍是一条灰块。
-        var isChrome = (r.height <= 64 && r.width >= 0.45 * window.innerWidth) ||
+        var isChrome = inOverlay || (r.height <= 64 && r.width >= 0.45 * window.innerWidth) ||
           cs.position === 'sticky';
         // 伪元素背景：登记颜色、打 data 标记，规则在末尾统一生成。
         var pb = getComputedStyle(el, '::before');
@@ -281,7 +298,7 @@ const glassScript = `(function () {
           (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
           (cs.backgroundImage && cs.backgroundImage !== 'none');
         if (!painted) continue;
-        fade(el, r);
+        fade(el, r, inOverlay);
       } catch (e) {
         if (!stats.err) stats.err = String(e);
       }
@@ -320,6 +337,14 @@ const glassScript = `(function () {
           // 主题切换收敛期间禁掉一切过渡，颜色瞬时到位（平时不影响动画）。
           ' html.__mygo-retheme *, html.__mygo-retheme *::before,' +
           ' html.__mygo-retheme *::after { transition: none !important; }' +
+          // 右缘定位浮层（多轮对话的定位轨/位置标签）整棵子树清零：
+          // 玻璃上它们是挡视线的实心块；按钮类不受影响。
+          ' [data-mygo-po], [data-mygo-po] * { background-color: transparent' +
+          ' !important; background-image: none !important; box-shadow: none' +
+          ' !important; }' +
+          ' [data-mygo-po]::before, [data-mygo-po]::after,' +
+          ' [data-mygo-po] *::before, [data-mygo-po] *::after {' +
+          ' background: transparent !important; box-shadow: none !important; }' +
           // 滚动条轨道/角落清零，滑块给半透明，去掉白条痕迹。
           ' ::-webkit-scrollbar, ::-webkit-scrollbar-track,' +
           ' ::-webkit-scrollbar-corner { background: transparent !important; }' +
@@ -371,13 +396,17 @@ const glassScript = `(function () {
     try {
       document.documentElement.classList.add('__mygo-retheme');
     } catch (e) {}
-    run();
-    [120, 350, 800, 1600].forEach(function (d) { setTimeout(run, d); });
-    setTimeout(function () {
+    if (window.__mygoGlassBurstT) clearTimeout(window.__mygoGlassBurstT);
+    // 密集收敛：页面主题落地时机不受控（React 渐进重绘），多跑几轮
+    // 覆盖延迟落地；每轮改色都是瞬时的（元素过渡已禁）。
+    [0, 80, 200, 450, 900, 1500, 2400].forEach(function (d) {
+      setTimeout(run, d);
+    });
+    window.__mygoGlassBurstT = setTimeout(function () {
       try {
         document.documentElement.classList.remove('__mygo-retheme');
       } catch (e) {}
-    }, 2200);
+    }, 3000);
   }
   try {
     var mq = matchMedia('(prefers-color-scheme: dark)');
@@ -397,7 +426,7 @@ const glassScript = `(function () {
     childList: true, subtree: true,
     attributes: true, attributeFilter: ['class', 'style']
   });
-  setInterval(run, 1500);
+  setInterval(run, 900);
 })()`
 
 // glassDebugScript 仅在 MYGO_DEBUG_GLASS 置位时附加：把玻璃注入的运行
@@ -1223,13 +1252,15 @@ func (a *app) startWindow() {
 
 	// 调试探针：MYGO_DEBUG_GLASS 置位时把页面状态打到日志。
 	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
-		time.AfterFunc(20*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.5); const v = document.getElementById('__mygo-veil'); const items = []; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width < 300 || r.height < 40) continue; const cs = getComputedStyle(el); const m = /rgba?\(([^)]+)\)/.exec(cs.backgroundColor || ''); const p = m ? m[1].split(',').map(Number) : []; const a = p.length > 3 ? p[3] : 1; if (a > 0.02) { items.push({t: el.tagName + '.' + String(el.className).slice(0, 12), a: +a.toFixed(3)}); if (items.length >= 5) break; } } return JSON.stringify({veil: v ? [v.style.opacity, getComputedStyle(v).backgroundColor] : 'MISSING', items}); })())`)
-			log.Printf("GLASS_V50: err=%v res=%v", err, res)
+		time.AfterFunc(12*time.Second, func() {
+			_, _ = p.Eval(`JSON.stringify((() => { window.__mygoGlassSeen = []; if (!window.__mygoGlassObs) { window.__mygoGlassObs = new MutationObserver(function () { for (const el of document.querySelectorAll('body *')) { const cs = getComputedStyle(el); if (cs.position !== 'fixed' && cs.position !== 'absolute') continue; const r = el.getBoundingClientRect(); if (r.width < 8 || r.height < 8) continue; const paint = (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') || (cs.boxShadow && cs.boxShadow !== 'none'); if (!paint) continue; const key = el.tagName + '.' + String(el.className).slice(0, 18); const rec = key + '|' + cs.position + '|' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) + '|' + cs.backgroundColor.slice(0, 22); if (window.__mygoGlassSeen.indexOf(rec) === -1 && window.__mygoGlassSeen.length < 30) window.__mygoGlassSeen.push(rec); } }); window.__mygoGlassObs.observe(document.body, {childList: true, subtree: true, attributes: true}); } return 'installed'; })())`)
 		})
-		time.AfterFunc(23*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.85); const v = document.getElementById('__mygo-veil'); const items = []; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width < 300 || r.height < 40) continue; const cs = getComputedStyle(el); const m = /rgba?\(([^)]+)\)/.exec(cs.backgroundColor || ''); const p = m ? m[1].split(',').map(Number) : []; const a = p.length > 3 ? p[3] : 1; if (a > 0.02) { items.push({t: el.tagName + '.' + String(el.className).slice(0, 12), a: +a.toFixed(3)}); if (items.length >= 5) break; } } return JSON.stringify({veil: v ? v.style.opacity : 'MISSING', items}); })())`)
-			log.Printf("GLASS_V85: err=%v res=%v", err, res)
+		time.AfterFunc(17*time.Second, func() {
+			_, _ = p.Eval(`(function s(i){ window.scrollBy(0, 120); if (i > 0) setTimeout(function(){ s(i - 1); }, 120); })(25)`)
+		})
+		time.AfterFunc(24*time.Second, func() {
+			res, err := p.Eval(`JSON.stringify(window.__mygoGlassSeen || [])`)
+			log.Printf("GLASS_SEEN: err=%v res=%v", err, res)
 		})
 	}
 
