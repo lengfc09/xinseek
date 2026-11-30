@@ -224,91 +224,183 @@ const glassScript = `(function () {
       veil.style.opacity = op;
     }
   }
-  // fade 把元素底色按（1 - 强度）渐变。每轮先撤掉上一次的内联覆盖、
-  // 重新读主题的真实底色再渐变——否则系统主题切换后，getComputedStyle
-  // 读回的是我们自己写入的旧颜色并自我固化，背景永远停在旧主题。
-  // alpha 是【原 alpha × (1-强度)】：DeepSeek 的 hover/吸顶条常用
-  // rgba(0,0,0,0.0x) 微透明遮罩，直接把 alpha 换成 0.6 会把浅遮罩
-  // 放大成大黑块。
-  // 「条状物」（高≤64px 且宽≥45% 屏宽）与 sticky/fixed 同属遮罩，
-  // 强度>0 时直接清零：它们的实底按比例渐变后仍是一条硬边深色带。
-  function fade(el, r, forceClear) {
+  // processBatch 三段式批处理：A 段只写（撤回自家内联覆盖、撤 data 伪元素
+  // 标记），B 段只读（rect + computed——读是布局强制点，批量摊销到一次
+  // 重排），C 段只写（渐变值、伪元素标记、统计）。旧实现逐元素「写读交
+  // 替」，每个元素都强制一次整页重排——滚动时虚拟列表不停挂载新行，重排
+  // 风暴就是滚动时 CPU 飙到 50% 的来源。
+  function processBatch(els) {
     var k = 1 - strength;
-    // 页面自己的行内样式（React inline style）会被我们的 setProperty 覆盖，
-    // 必须缓存并在每轮恢复后再读真实底色——直接 removeProperty 会把行内
-    // 原值永久抹掉，导致这些元素任何强度都透明（只有 0 恢复）。优先级
-    // important 是我们写的标记；页面重写行内样式时不带 important，借此
-    // 刷新缓存（主题切换后行内背景保持新鲜）。
-    var ours = el.style.getPropertyPriority('background-color') === 'important';
-    var inlineNow = el.style.getPropertyValue('background-color');
-    var imgOurs = el.style.getPropertyPriority('background-image') === 'important';
-    var imgNow = el.style.getPropertyValue('background-image');
-    touch(el);
-    if (!ours && inlineNow) el.__mygoBgInline = inlineNow;
-    if (!imgOurs && imgNow) el.__mygoImgInline = imgNow;
-    // 禁掉该元素的颜色过渡：主题切换/扫描改色必须瞬时到位，
-    // 否则每轮改色都触发页面自带的 300ms 渐变，呈现"一步一步"变色。
-    if (!el.__mygoTransSet) {
-      el.__mygoTransSet = true;
-      wrote(el);
-      el.style.setProperty('transition', 'none', 'important');
-    }
-    if (ours) {
-      wrote(el);
-      if (el.__mygoBgInline) el.style.setProperty('background-color', el.__mygoBgInline);
-      else el.style.removeProperty('background-color');
-    }
-    if (imgOurs) {
-      wrote(el);
-      if (el.__mygoImgInline) el.style.setProperty('background-image', el.__mygoImgInline);
-      else el.style.removeProperty('background-image');
-    }
-    var cs = getComputedStyle(el);
-    var rgba = parseRGBA(cs.backgroundColor);
-    var bar = r.height <= 64 && r.width >= 0.45 * window.innerWidth;
-    var chrome = bar || cs.position === 'sticky' || forceClear;
-    // 原色缓存：拖滑条时按它直接重写，不再做 getComputedStyle。
-    el.__mygoOrig = rgba;
-    el.__mygoChrome = chrome;
-    el.__mygoHasImg = !!(cs.backgroundImage && cs.backgroundImage !== 'none');
-    el.__mygoBgLast = ''; // 刚撤回内联覆盖，强制重写一次
-    el.__mygoImgLast = '';
-    if (rgba) {
-      var a = chrome ? 0 : rgba[3] * k;
-      // 磨砂底取色：面积加权「真表面」（alpha≥0.8，半透明遮罩不参与）。
-      // 增量维护：重刷先减去旧贡献再加新贡献——增量补玻璃/拖滑条都无需
-      // 全量重算，均值始终正确；旧版靠周期全扫重算，扫描一停就断档。
-      if (el.__mygoStatW) {
-        stats.wsum -= el.__mygoStatW;
-        stats.rsum -= el.__mygoStatR;
-        stats.gsum -= el.__mygoStatG;
-        stats.bsum -= el.__mygoStatB;
-        el.__mygoStatW = 0;
+    var overlaySeen = [];
+    // ---- A 段：纯写（撤回 / 撤标记）----
+    var pending = [];
+    for (var i = 0; i < els.length; i++) {
+      var el = els[i];
+      if (el.nodeType !== 1) continue;
+      el.__mygoDirty = false;
+      if (!el.isConnected || el === document.__mygoGlassVeil) continue;
+      // 页面自己的行内样式（React inline style）会被我们的 setProperty 覆盖，
+      // 必须缓存并撤回后再读真实底色——直接 removeProperty 会把行内原值
+      // 永久抹掉。优先级 important 是我们写的标记；页面重写行内样式时不带
+      // important，借此刷新缓存（主题切换后行内背景保持新鲜）。
+      var ours = el.style.getPropertyPriority('background-color') === 'important';
+      var inlineNow = el.style.getPropertyValue('background-color');
+      var imgOurs = el.style.getPropertyPriority('background-image') === 'important';
+      var imgNow = el.style.getPropertyValue('background-image');
+      touch(el);
+      if (!ours && inlineNow) el.__mygoBgInline = inlineNow;
+      if (!imgOurs && imgNow) el.__mygoImgInline = imgNow;
+      // 禁掉该元素的颜色过渡：改色必须瞬时到位，否则触发页面自带渐变。
+      if (!el.__mygoTransSet) {
+        el.__mygoTransSet = true;
+        wrote(el);
+        el.style.setProperty('transition', 'none', 'important');
       }
-      if (!chrome && rgba[3] >= 0.8) {
-        var area = r.width * r.height;
-        el.__mygoStatW = area;
-        el.__mygoStatR = rgba[0] * area;
-        el.__mygoStatG = rgba[1] * area;
-        el.__mygoStatB = rgba[2] * area;
-        stats.wsum += area;
-        stats.rsum += el.__mygoStatR;
-        stats.gsum += el.__mygoStatG;
-        stats.bsum += el.__mygoStatB;
+      if (ours) {
+        wrote(el);
+        if (el.__mygoBgInline) el.style.setProperty('background-color', el.__mygoBgInline);
+        else el.style.removeProperty('background-color');
       }
-      setBg(el, 'rgba(' + rgba[0] + ',' + rgba[1] + ',' + rgba[2] + ',' +
-        a.toFixed(3) + ')');
-      stats.faded++;
-    } else if (k <= 0.001) {
-      setBg(el, 'transparent');
+      if (imgOurs) {
+        wrote(el);
+        if (el.__mygoImgInline) el.style.setProperty('background-image', el.__mygoImgInline);
+        else el.style.removeProperty('background-image');
+      }
+      el.removeAttribute('data-mygo-pb');
+      el.removeAttribute('data-mygo-pa');
+      el.removeAttribute('data-mygo-pc');
+      el.removeAttribute('data-mygo-pi');
+      pending.push(el);
     }
-    // 背景图（装饰性渐变/图片）在玻璃上一律隐藏：页面渐变与桌面壁纸
-    // 两层渐变叠在一起很丑；滑动条的中间态由纯色背景的连续渐变承担。
-    if (cs.backgroundImage && cs.backgroundImage !== 'none') {
-      el.__mygoImgLast = 'none';
-      wrote(el);
-      el.style.setProperty('background-image', 'none', 'important');
+    // ---- B 段：纯读 ----
+    var plans = [];
+    for (var i = 0; i < pending.length; i++) {
+      var el = pending[i];
+      var r = el.getBoundingClientRect();
+      if (r.width === 0 && r.height === 0) continue;
+      var cs = getComputedStyle(el);
+      // 右缘定位浮层（多轮对话的定位轨/位置标签）：贴右缘的 fixed/absolute
+      // 容器整棵子树清零；含按钮的子树（回到底部按钮等）不属于此类，保留。
+      var overlay = (cs.position === 'fixed' || cs.position === 'absolute') &&
+        r.right >= window.innerWidth - 340 &&
+        r.left >= window.innerWidth - 400 && r.width <= 320 &&
+        el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button' &&
+        !/(^|\s)ds-button/.test(el.className || '') &&
+        !el.querySelector('.ds-button, button, [role="button"]');
+      if (overlay) overlaySeen.push(el);
+      var inOverlay = overlay || !!el.closest('[data-mygo-po]');
+      if (!inOverlay) {
+        for (var pp = el.parentElement; pp; pp = pp.parentElement) {
+          if (overlaySeen.indexOf(pp) >= 0) { inOverlay = true; break; }
+        }
+      }
+      // 遮罩条（高≤64px 且宽≥45% 屏宽、sticky、浮层）直接清零，不走连续
+      // 渐变——渐变出来仍是一条灰块。alpha = 原 alpha ×（1-强度）。
+      var isChrome = inOverlay ||
+        (r.height <= 64 && r.width >= 0.45 * window.innerWidth) ||
+        cs.position === 'sticky';
+      var pb = getComputedStyle(el, '::before');
+      var pbPainted = pb.content && pb.content !== 'none' && pb.backgroundColor &&
+        pb.backgroundColor !== 'rgba(0, 0, 0, 0)';
+      var pbImg = pb.content && pb.content !== 'none' && pb.backgroundImage &&
+        pb.backgroundImage !== 'none';
+      var pa = getComputedStyle(el, '::after');
+      var paPainted = pa.content && pa.content !== 'none' && pa.backgroundColor &&
+        pa.backgroundColor !== 'rgba(0, 0, 0, 0)';
+      var paImg = pa.content && pa.content !== 'none' && pa.backgroundImage &&
+        pa.backgroundImage !== 'none';
+      var plan = {el: el, tags: [], overlay: overlay, isChrome: isChrome};
+      if (isChrome) {
+        if (pbPainted || paPainted) plan.tags.push(['data-mygo-pc', '']);
+      } else {
+        if (pbPainted) {
+          var ib = pseudoId(pseudoB, pb.backgroundColor);
+          if (ib >= 0) plan.tags.push(['data-mygo-pb', String(ib)]);
+        }
+        if (paPainted) {
+          var ia = pseudoId(pseudoA, pa.backgroundColor);
+          if (ia >= 0) plan.tags.push(['data-mygo-pa', String(ia)]);
+        }
+      }
+      if (pbImg || paImg) plan.tags.push(['data-mygo-pi', '']);
+      var painted =
+        (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
+        (cs.backgroundImage && cs.backgroundImage !== 'none');
+      if (painted) {
+        plan.painted = true;
+        var rgba = parseRGBA(cs.backgroundColor);
+        plan.rgba = rgba;
+        plan.hasImg = !!(cs.backgroundImage && cs.backgroundImage !== 'none');
+        if (rgba) {
+          var a = isChrome ? 0 : rgba[3] * k;
+          plan.bgVal = 'rgba(' + rgba[0] + ',' + rgba[1] + ',' + rgba[2] +
+            ',' + a.toFixed(3) + ')';
+          if (!isChrome && rgba[3] >= 0.8) {
+            var area = r.width * r.height;
+            plan.stat = [area, rgba[0] * area, rgba[1] * area, rgba[2] * area];
+          }
+        } else if (k <= 0.001) {
+          plan.bgVal = 'transparent';
+        }
+      }
+      // 伪元素里的「真表面」（如气泡遮罩）也计入磨砂底取色，并入本元素的
+      // 统计贡献——增量维护需要按元素整体撤销/重加。
+      for (var pi = 0; pi < 2; pi++) {
+        var pc = parseRGBA(pi ? pa.backgroundColor : pb.backgroundColor);
+        if (pc && pc[3] >= 0.8) {
+          var pArea = r.width * r.height;
+          if (!plan.stat) plan.stat = [0, 0, 0, 0];
+          plan.stat[0] += pArea;
+          plan.stat[1] += pc[0] * pArea;
+          plan.stat[2] += pc[1] * pArea;
+          plan.stat[3] += pc[2] * pArea;
+        }
+      }
+      plans.push(plan);
     }
+    // ---- C 段：纯写 ----
+    for (var i = 0; i < plans.length; i++) {
+      var plan = plans[i], el = plan.el;
+      if (plan.overlay) el.setAttribute('data-mygo-po', '');
+      for (var t = 0; t < plan.tags.length; t++) {
+        el.setAttribute(plan.tags[t][0], plan.tags[t][1]);
+      }
+      if (plan.painted) {
+        // 原色缓存：拖滑条按缓存直写，不再读 computed。
+        el.__mygoOrig = plan.rgba;
+        el.__mygoChrome = plan.isChrome;
+        el.__mygoHasImg = plan.hasImg;
+        el.__mygoBgLast = '';
+        if (plan.bgVal !== undefined) setBg(el, plan.bgVal);
+        if (plan.rgba) stats.faded++;
+      }
+      // 磨砂底取色：面积加权「真表面」，增量维护（减旧加新，含伪元素）。
+      if (plan.stat !== undefined || el.__mygoStatW) {
+        if (el.__mygoStatW) {
+          stats.wsum -= el.__mygoStatW;
+          stats.rsum -= el.__mygoStatR;
+          stats.gsum -= el.__mygoStatG;
+          stats.bsum -= el.__mygoStatB;
+          el.__mygoStatW = 0;
+        }
+        if (plan.stat) {
+          el.__mygoStatW = plan.stat[0];
+          el.__mygoStatR = plan.stat[1];
+          el.__mygoStatG = plan.stat[2];
+          el.__mygoStatB = plan.stat[3];
+          stats.wsum += plan.stat[0];
+          stats.rsum += plan.stat[1];
+          stats.gsum += plan.stat[2];
+          stats.bsum += plan.stat[3];
+        }
+      }
+      if (plan.hasImg) {
+        el.__mygoImgLast = 'none';
+        wrote(el);
+        el.style.setProperty('background-image', 'none', 'important');
+      }
+    }
+    return plans.length;
   }
   function sweep() {
     if (strength <= 0) {
@@ -326,76 +418,7 @@ const glassScript = `(function () {
     stats.bsum = 0;
     for (var si = 0; si < touched.length; si++) touched[si].__mygoStatW = 0;
     pseudoStyle.textContent = ''; // 撤掉规则，读到伪元素的主题真实色
-    var els = document.querySelectorAll('html, body, body *');
-    for (var i = 0; i < els.length; i++) {
-      try {
-        var el = els[i];
-        if (el === document.__mygoGlassVeil) continue; // 自家层不参与渐变
-        var r = el.getBoundingClientRect();
-        if (r.width === 0 && r.height === 0) continue;
-        var cs = getComputedStyle(el);
-        // 右缘定位浮层（多轮对话的定位轨/位置标签）：贴右缘的 fixed/absolute
-        // 容器整棵子树清零（标签/刻度多为 relative/static 后代）。
-        // 含按钮的子树（回到底部按钮等）不属于此类，保留。
-        var overlay = (cs.position === 'fixed' || cs.position === 'absolute') &&
-          r.right >= window.innerWidth - 340 &&
-          r.left >= window.innerWidth - 400 && r.width <= 320 &&
-          el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button' &&
-          !/(^|\s)ds-button/.test(el.className || '') &&
-          !el.querySelector('.ds-button, button, [role="button"]');
-        if (overlay) el.setAttribute('data-mygo-po', '');
-        // 浮层子树内的元素（含 relative/static 后代）也按遮罩清零：我们
-        // 写入的内联 !important 会压过样式表清零规则，必须在内联层解决。
-        var inOverlay = overlay || !!el.closest('[data-mygo-po]');
-        // 遮罩条（高≤64px 且宽≥45% 屏宽、sticky）的伪元素底统一清零，
-        // 不走连续渐变——渐变出来仍是一条灰块。
-        var isChrome = inOverlay || (r.height <= 64 && r.width >= 0.45 * window.innerWidth) ||
-          cs.position === 'sticky';
-        // 伪元素背景：登记颜色、打 data 标记，规则在末尾统一生成。
-        var pb = getComputedStyle(el, '::before');
-        var pbPainted = pb.content && pb.content !== 'none' && pb.backgroundColor &&
-          pb.backgroundColor !== 'rgba(0, 0, 0, 0)';
-        var pbImg = pb.content && pb.content !== 'none' && pb.backgroundImage &&
-          pb.backgroundImage !== 'none';
-        var pa = getComputedStyle(el, '::after');
-        var paPainted = pa.content && pa.content !== 'none' && pa.backgroundColor &&
-          pa.backgroundColor !== 'rgba(0, 0, 0, 0)';
-        var paImg = pa.content && pa.content !== 'none' && pa.backgroundImage &&
-          pa.backgroundImage !== 'none';
-        if (isChrome) {
-          if (pbPainted || paPainted) el.setAttribute('data-mygo-pc', '');
-        } else {
-          if (pbPainted) {
-            var ib = pseudoId(pseudoB, pb.backgroundColor);
-            if (ib >= 0) el.setAttribute('data-mygo-pb', ib);
-          }
-          if (paPainted) {
-            var ia = pseudoId(pseudoA, pa.backgroundColor);
-            if (ia >= 0) el.setAttribute('data-mygo-pa', ia);
-          }
-        }
-        // 伪元素里的「真表面」（如气泡遮罩）也计入磨砂底取色。
-        for (var pi = 0; pi < 2; pi++) {
-          var pc = parseRGBA(pi ? pa.backgroundColor : pb.backgroundColor);
-          if (pc && pc[3] >= 0.8) {
-            var pArea = r.width * r.height;
-            stats.wsum += pArea;
-            stats.rsum += pc[0] * pArea;
-            stats.gsum += pc[1] * pArea;
-            stats.bsum += pc[2] * pArea;
-          }
-        }
-        // 伪元素背景图（渐变）：整层按强度透明度渐变。
-        if (pbImg || paImg) el.setAttribute('data-mygo-pi', '');
-        var painted =
-          (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
-          (cs.backgroundImage && cs.backgroundImage !== 'none');
-        if (!painted) continue;
-        fade(el, r, inOverlay);
-      } catch (e) {
-        if (!stats.err) stats.err = String(e);
-      }
-    }
+    processBatch(document.querySelectorAll('html, body, body *'));
     clearWriting();
     rebuildPseudo();
   }
@@ -631,12 +654,18 @@ const glassScript = `(function () {
       }
     } catch (e) {}
   }
+  var scrollRaf = 0;
   document.addEventListener('scroll', function (e) {
     var t = e.target;
     if (t && t.nodeType === 1 && t.scrollHeight - t.clientHeight > 500) {
       window.__mygoScrollEl = t;
     }
-    compactState();
+    // 滚动事件每帧都来：按帧合并，别每帧跑两次 compactState。
+    if (scrollRaf) return;
+    scrollRaf = requestAnimationFrame(function () {
+      scrollRaf = 0;
+      compactState();
+    });
   }, true);
   document.addEventListener('focusin', function () {
     lastFocusAt = Date.now();
@@ -669,61 +698,15 @@ const glassScript = `(function () {
       for (var i = 0; i < all.length; i++) queueDirty(all[i]);
     }
   }
-  // processOne 给单个元素补玻璃：先撤 data 标记再读伪元素真实色（规则
-  // 不指向它时读到的才是主题原色），随后按全量扫描同样的规则分类、渐变。
-  function processOne(el) {
-    el.__mygoDirty = false;
-    if (!el.isConnected) return;
-    if (el === document.__mygoGlassVeil) return; // 磨砂底是自家层，不参与渐变
-    var r = el.getBoundingClientRect();
-    if (r.width === 0 && r.height === 0) return;
-    el.removeAttribute('data-mygo-pb');
-    el.removeAttribute('data-mygo-pa');
-    el.removeAttribute('data-mygo-pc');
-    el.removeAttribute('data-mygo-pi');
-    var cs = getComputedStyle(el);
-    var overlay = (cs.position === 'fixed' || cs.position === 'absolute') &&
-      r.right >= window.innerWidth - 340 &&
-      r.left >= window.innerWidth - 400 && r.width <= 320 &&
-      el.tagName !== 'BUTTON' && el.getAttribute('role') !== 'button' &&
-      !/(^|\s)ds-button/.test(el.className || '') &&
-      !el.querySelector('.ds-button, button, [role="button"]');
-    if (overlay) el.setAttribute('data-mygo-po', '');
-    var inOverlay = overlay || !!el.closest('[data-mygo-po]');
-    var isChrome = inOverlay ||
-      (r.height <= 64 && r.width >= 0.45 * window.innerWidth) ||
-      cs.position === 'sticky';
-    var pb = getComputedStyle(el, '::before');
-    var pbPainted = pb.content && pb.content !== 'none' && pb.backgroundColor &&
-      pb.backgroundColor !== 'rgba(0, 0, 0, 0)';
-    var pbImg = pb.content && pb.content !== 'none' && pb.backgroundImage &&
-      pb.backgroundImage !== 'none';
-    var pa = getComputedStyle(el, '::after');
-    var paPainted = pa.content && pa.content !== 'none' && pa.backgroundColor &&
-      pa.backgroundColor !== 'rgba(0, 0, 0, 0)';
-    var paImg = pa.content && pa.content !== 'none' && pa.backgroundImage &&
-      pa.backgroundImage !== 'none';
-    if (isChrome) {
-      if (pbPainted || paPainted) el.setAttribute('data-mygo-pc', '');
-    } else {
-      if (pbPainted) {
-        var ib = pseudoId(pseudoB, pb.backgroundColor);
-        if (ib >= 0) el.setAttribute('data-mygo-pb', ib);
-      }
-      if (paPainted) {
-        var ia = pseudoId(pseudoA, pa.backgroundColor);
-        if (ia >= 0) el.setAttribute('data-mygo-pa', ia);
-      }
-    }
-    if (pbImg || paImg) el.setAttribute('data-mygo-pi', '');
-    var painted =
-      (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
-      (cs.backgroundImage && cs.backgroundImage !== 'none');
-    if (!painted) return;
-    fade(el, r, inOverlay);
-  }
   // pruneStats 把已脱离 DOM 的元素贡献从磨砂底取色里减掉：SPA 替换骨架
   // 时旧元素不会走 restore，不清理会让统计漂向骨架色。
+  var prunedAt = 0;
+  function pruneStatsThrottled() {
+    var n = Date.now();
+    if (n - prunedAt < 1000) return;
+    prunedAt = n;
+    pruneStats();
+  }
   function pruneStats() {
     for (var i = 0; i < touched.length; i++) {
       var el = touched[i];
@@ -748,24 +731,27 @@ const glassScript = `(function () {
     var budget = 400; // 单次上限，余量下一轮，避免长任务卡输入
     var q = dirtyQueue;
     dirtyQueue = [];
+    var batch = [];
     var overflow = false;
     for (var i = 0; i < q.length; i++) {
-      if (i >= budget) {
+      if (i < budget) batch.push(q[i]);
+      else {
         overflow = true;
         if (q[i].__mygoDirty) dirtyQueue.push(q[i]);
-        continue;
       }
-      try {
-        processOne(q[i]);
-      } catch (e) {}
     }
-    if (overflow) setTimeout(processQueue, 60);
+    try {
+      processBatch(batch);
+    } catch (e) {
+      if (!stats.err) stats.err = String(e);
+    }
+    if (overflow && dirtyQueue.length) setTimeout(processQueue, 60);
     clearWriting();
     rebuildPseudo();
     markDrag(); // 拖拽条几何复核（已标记时只读一次 rect，廉价）
     // 增量刷新后磨砂底必须跟着更新：启动时全扫发生在骨架屏上，SPA 长出
     // 真界面后颜色只在增量里出现——不更新就停在骨架色，直到下次拖滑块。
-    pruneStats();
+    pruneStatsThrottled();
     updateVeil();
   }
   var queueT = 0;
@@ -1731,6 +1717,10 @@ func (a *app) startWindow() {
 		time.AfterFunc(700*time.Millisecond, func() {
 			res, err := p.Eval(`JSON.stringify({on: !!window.__mygoGlassOn, ready: document.readyState, strength: window.__mygoGlassInit})`)
 			log.Printf("GLASS_EARLY: err=%v res=%v", err, res)
+		})
+		time.AfterFunc(19*time.Second, func() {
+			// 滚动压测：持续快滚 12 秒（模拟浏览长对话），供外部采样 CPU。
+			_, _ = p.Eval(`(function(){ var n = 0; window.__mygoScrollTest = setInterval(function(){ var sc = window.__mygoScrollEl || document.querySelector('.ds-virtual-list'); if (sc) sc.scrollTop += 40; if (++n > 750) clearInterval(window.__mygoScrollTest); }, 16); })()`)
 		})
 		time.AfterFunc(18*time.Second, func() {
 			_, _ = p.Eval(`(function(){ const sc = document.querySelector('.ds-virtual-list') || document.scrollingElement; sc.scrollTop = 400; window.scrollTo(0, 400); })()`)
