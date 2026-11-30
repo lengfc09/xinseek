@@ -132,10 +132,11 @@ const glassScript = `(function () {
   }
   function rebuildPseudo() {
     // 遮罩条宿主的伪元素底一并清零（data-mygo-pc 标记）；伪元素背景图
-    // （渐变）整层按（1-强度）透明度渐变（data-mygo-pi 标记）。
+    // （渐变）整层按 kEff 透明度渐变（data-mygo-pi 标记）。
     var rules = ['[data-mygo-pc]::before, [data-mygo-pc]::after {' +
       ' background-color: transparent !important; }'];
-    var k = 1 - strength;
+    // 磨砂地板：强度 100% 也保留 25% 底色/不透明度。
+    var k = 0.25 + 0.75 * (1 - strength);
     if (k < 1) {
       rules.push('[data-mygo-pi]::before, [data-mygo-pi]::after {' +
         ' opacity: ' + k.toFixed(3) + ' !important; }');
@@ -187,11 +188,13 @@ const glassScript = `(function () {
     var rgba = parseRGBA(cs.backgroundColor);
     if (rgba) {
       // 「条状物」（高≤64px 且宽≥45% 屏宽）与吸顶条是遮罩型底色，
-      // 彻底清零（渐变出来就是一条灰块）；普通元素按（原 alpha × k）
-      // 连续渐变。
+      // 彻底清零（渐变出来就是一条灰块）；普通元素按（原 alpha × kEff）
+      // 连续渐变。kEff = 磨砂地板：强度 100% 也保留 25% 底色，
+      // 界面永远是毛玻璃观感，不会消失在壁纸里。
       var bar = r.height <= 64 && r.width >= 0.45 * window.innerWidth;
       var chrome = bar || cs.position === 'sticky';
-      var a = chrome ? 0 : rgba[3] * k;
+      var kEff = 0.25 + 0.75 * k;
+      var a = chrome ? 0 : rgba[3] * kEff;
       el.style.setProperty('background-color',
         'rgba(' + rgba[0] + ',' + rgba[1] + ',' + rgba[2] + ',' +
         a.toFixed(3) + ')', 'important');
@@ -199,13 +202,9 @@ const glassScript = `(function () {
     } else if (k <= 0.001) {
       el.style.setProperty('background-color', 'transparent', 'important');
     }
-    // 背景图（渐变）按色值乘 k 连续渐变；图片（url）清掉。
-    var imgBase = imgOurs && el.__mygoImgInline ? el.__mygoImgInline : cs.backgroundImage;
-    var fadedImg = fadeImage(imgBase, k);
-    if (fadedImg) {
-      el.style.setProperty('background-image', fadedImg, 'important');
-      stats.faded++;
-    } else if (imgBase && imgBase !== 'none') {
+    // 背景图（装饰性渐变/图片）在玻璃上一律隐藏：页面渐变与桌面壁纸
+    // 两层渐变叠在一起很丑；滑动条的中间态由纯色背景的连续渐变承担。
+    if (cs.backgroundImage && cs.backgroundImage !== 'none') {
       el.style.setProperty('background-image', 'none', 'important');
     }
   }
