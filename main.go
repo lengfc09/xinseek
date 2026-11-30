@@ -193,6 +193,16 @@ const glassScript = `(function () {
       var bar = r.height <= 64 && r.width >= 0.45 * window.innerWidth;
       var chrome = bar || cs.position === 'sticky';
       var a = chrome ? 0 : rgba[3] * k;
+      // 面积加权累计「真表面」色（alpha≥0.8），供磨砂底取色（自动跟随
+      // 页面深浅主题）；半透明遮罩（如全屏 0.4 黑纱）不参与，否则会把
+      // 颜色拖向黑。
+      if (!chrome && rgba[3] >= 0.8) {
+        var area = r.width * r.height;
+        stats.wsum += area;
+        stats.rsum += rgba[0] * area;
+        stats.gsum += rgba[1] * area;
+        stats.bsum += rgba[2] * area;
+      }
       el.style.setProperty('background-color',
         'rgba(' + rgba[0] + ',' + rgba[1] + ',' + rgba[2] + ',' +
         a.toFixed(3) + ')', 'important');
@@ -215,6 +225,10 @@ const glassScript = `(function () {
       rebuildPseudo();
       return;
     }
+    stats.wsum = 0;
+    stats.rsum = 0;
+    stats.gsum = 0;
+    stats.bsum = 0;
     pseudoStyle.textContent = ''; // 撤掉规则，读到伪元素的主题真实色
     var els = document.querySelectorAll('html, body, body *');
     for (var i = 0; i < els.length; i++) {
@@ -248,6 +262,17 @@ const glassScript = `(function () {
           if (paPainted) {
             var ia = pseudoId(pseudoA, pa.backgroundColor);
             if (ia >= 0) el.setAttribute('data-mygo-pa', ia);
+          }
+        }
+        // 伪元素里的「真表面」（如气泡遮罩）也计入磨砂底取色。
+        for (var pi = 0; pi < 2; pi++) {
+          var pc = parseRGBA(pi ? pa.backgroundColor : pb.backgroundColor);
+          if (pc && pc[3] >= 0.8) {
+            var pArea = r.width * r.height;
+            stats.wsum += pArea;
+            stats.rsum += pc[0] * pArea;
+            stats.gsum += pc[1] * pArea;
+            stats.bsum += pc[2] * pArea;
           }
         }
         // 伪元素背景图（渐变）：整层按强度透明度渐变。
@@ -305,7 +330,9 @@ const glassScript = `(function () {
       }
       // 磨砂底：替代 DeepSeek 自带实底背景的「主界面实心度」层。z-index -1
       // 铺在全部内容之下，alpha = 0.9×(1-强度)：0% 近原版实心，100% 全玻璃。
-      // 主界面的明暗由此层大范围连续响应；颜色按页面深浅主题取中性色。
+      // 主界面的明暗由此层大范围连续响应；颜色取 sweep 统计出的页面表面
+      // 色均值（按面积加权），自动跟随深浅主题——不能用 body 文字色判断，
+      // DeepSeek 的文字色只设在内层容器，body 是默认黑色会误判。
       if (!document.__mygoGlassVeil && document.body) {
         var veil = document.createElement('div');
         veil.id = '__mygo-veil';
@@ -315,17 +342,17 @@ const glassScript = `(function () {
         document.body.appendChild(veil);
         document.__mygoGlassVeil = veil;
       }
+      sweep();
       if (document.__mygoGlassVeil) {
-        var dark = (function () {
-          var c = parseRGBA(getComputedStyle(document.body).color);
-          return c && (c[0] + c[1] + c[2]) > 382; // 亮字 = 深色主题
-        })();
-        document.__mygoGlassVeil.style.backgroundColor =
-          dark ? 'rgb(14, 14, 16)' : 'rgb(250, 250, 252)';
+        var w = stats.wsum || 0;
+        if (w > 0) {
+          document.__mygoGlassVeil.style.backgroundColor = 'rgb(' +
+            Math.round(stats.rsum / w) + ',' + Math.round(stats.gsum / w) +
+            ',' + Math.round(stats.bsum / w) + ')';
+        }
         document.__mygoGlassVeil.style.opacity =
           strength <= 0 ? '0' : (0.9 * (1 - strength)).toFixed(3);
       }
-      sweep();
       markDrag();
     } catch (e) {}
   }
