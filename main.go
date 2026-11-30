@@ -102,7 +102,9 @@ const glassScript = `(function () {
   // alpha 是【原 alpha × (1-强度)】：DeepSeek 的 hover/吸顶条常用
   // rgba(0,0,0,0.0x) 微透明遮罩，直接把 alpha 换成 0.6 会把浅遮罩
   // 放大成大黑块。
-  function fade(el) {
+  // 「条状物」（高≤64px 且宽≥45% 屏宽）与 sticky/fixed 同属遮罩，
+  // 强度>0 时直接清零：它们的实底按比例渐变后仍是一条硬边深色带。
+  function fade(el, r) {
     var k = 1 - strength;
     touch(el);
     el.style.removeProperty('background-color');
@@ -110,10 +112,8 @@ const glassScript = `(function () {
     var cs = getComputedStyle(el);
     var rgba = parseRGBA(cs.backgroundColor);
     if (rgba) {
-      // 吸顶/悬浮条的底色是遮挡滚动内容的遮罩，原设计与页面底色同色
-      // （隐形）；玻璃化后页面底色没了，渐变的遮罩反而显形成一条色带。
-      // 这类（sticky/fixed）在强度>0 时直接清零，不按比例渐变。
-      var mask = cs.position === 'sticky' || cs.position === 'fixed';
+      var bar = r.height <= 64 && r.width >= 0.45 * window.innerWidth;
+      var mask = bar || cs.position === 'sticky' || cs.position === 'fixed';
       var a = mask ? 0 : rgba[3] * k;
       el.style.setProperty('background-color',
         'rgba(' + rgba[0] + ',' + rgba[1] + ',' + rgba[2] + ',' +
@@ -145,7 +145,7 @@ const glassScript = `(function () {
           (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
           (cs.backgroundImage && cs.backgroundImage !== 'none');
         if (!painted) continue;
-        fade(el);
+        fade(el, r);
       } catch (e) {
         if (!stats.err) stats.err = String(e);
       }
@@ -179,7 +179,15 @@ const glassScript = `(function () {
         var s = document.createElement('style');
         s.textContent = 'html::before, html::after,' +
           ' body::before, body::after { background: transparent !important;' +
-          ' background-image: none !important; }';
+          ' background-image: none !important; }' +
+          // 伪元素背景（气泡遮罩、hover 层、条带）无法内联渐变，
+          // 统一清零；背景图（图标）保留。
+          ' *::before, *::after { background-color: transparent !important; }' +
+          // 滚动条轨道/角落清零，滑块给半透明，去掉白条痕迹。
+          ' ::-webkit-scrollbar, ::-webkit-scrollbar-track,' +
+          ' ::-webkit-scrollbar-corner { background: transparent !important; }' +
+          ' ::-webkit-scrollbar-thumb { background: rgba(128, 128, 128, 0.35)' +
+          ' !important; border-radius: 4px; }';
         (document.head || document.documentElement).appendChild(s);
         document.__mygoGlassStyle = s;
       }
@@ -1035,16 +1043,8 @@ func (a *app) startWindow() {
 	// 调试探针：MYGO_DEBUG_GLASS 置位时把页面状态打到日志。
 	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
 		time.AfterFunc(20*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify((() => { const btn = document.querySelector('button[aria-label*="侧边栏"], button[aria-label*="sidebar" i]'); if (btn) btn.click(); return JSON.stringify({toggled: !!btn}); })())`)
-			log.Printf("GLASS_S1: err=%v res=%v", err, res)
-		})
-		time.AfterFunc(23*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify((() => { const find = () => { for (const el of document.querySelectorAll('body *')) { const t = (el.textContent || '').trim(); if (!t.startsWith('置顶')) continue; if (el.children.length > 3) continue; const cs = getComputedStyle(el); if (cs.backgroundColor !== 'rgba(0, 0, 0, 0)') return el; } return null; }; const el = find(); if (!el) return JSON.stringify({found: false}); const r = el.getBoundingClientRect(); el.style.setProperty('background-color', 'rgba(255, 0, 0, 0.5)', 'important'); window.__mygoRedEl = el; return JSON.stringify({found: true, rect: [Math.round(r.width), Math.round(r.height)], cls: el.className}); })())`)
-			log.Printf("GLASS_S2: err=%v res=%v", err, res)
-		})
-		time.AfterFunc(26*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify((() => { const el = window.__mygoRedEl; if (!el) return 'no el'; const before = el.style.backgroundColor || '-'; const f0 = (window.__mygoGlassStats || {}).faded; window.__mygoGlassSetStrength(0.387); const after = el.style.backgroundColor || '-'; const f1 = (window.__mygoGlassStats || {}).faded; const r = el.getBoundingClientRect(); return JSON.stringify({before, after, fBefore: f0, fAfter: f1, rect: [Math.round(r.width), Math.round(r.height)]}); })())`)
-			log.Printf("GLASS_S3: err=%v res=%v", err, res)
+			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.5); const out = []; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width < 300 || r.height < 18) continue; const cs = getComputedStyle(el); const m = /rgba?\(([^)]+)\)/.exec(cs.backgroundColor || ''); const p = m ? m[1].split(',').map(Number) : []; const a = p.length > 3 ? p[3] : 1; const b = getComputedStyle(el, '::before'); const af = getComputedStyle(el, '::after'); const pb = b.backgroundColor !== 'rgba(0, 0, 0, 0)' || b.backgroundImage !== 'none' || af.backgroundColor !== 'rgba(0, 0, 0, 0)' || af.backgroundImage !== 'none'; const bd = cs.backdropFilter && cs.backdropFilter !== 'none'; if (a > 0.25 || pb || bd) { out.push({tag: el.tagName + '.' + String(el.className).slice(0, 20), text: (el.textContent || '').trim().slice(0, 10), a: +a.toFixed(2), pos: cs.position, bd: cs.backdropFilter.slice(0, 16), pbB: b.backgroundColor.slice(0, 20) + '/' + (b.backgroundImage !== 'none' ? 'img' : '-'), pbA: af.backgroundColor.slice(0, 20), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height)}); if (out.length >= 14) break; } } return JSON.stringify(out); })())`)
+			log.Printf("GLASS_BANDS: err=%v res=%v", err, res)
 		})
 	}
 
