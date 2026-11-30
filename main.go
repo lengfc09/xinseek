@@ -381,6 +381,7 @@ const glassScript = `(function () {
         document.__mygoGlassVeil.style.opacity =
           strength <= 0 ? '0' : (0.9 * (1 - strength)).toFixed(3);
       }
+      compactState();
       markDrag();
     } catch (e) {}
   }
@@ -413,6 +414,99 @@ const glassScript = `(function () {
     if (mq.addEventListener) mq.addEventListener('change', burst);
     else if (mq.addListener) mq.addListener(burst);
   } catch (e) {}
+  // ---- 输入框滚动收缩（独立于玻璃强度，0% 也可用）----
+  // 向下滚动看历史时把输入框收成一行（芯片排隐藏、按钮浮右下），
+  // 不遮挡输出；滚回底部或聚焦输入框时恢复。
+  var compactStyle = document.createElement('style');
+  compactStyle.textContent =
+    ' html[data-mygo-compact] [data-mygo-composer] [data-mygo-area] {' +
+    ' height: auto !important; min-height: 0 !important; }' +
+    ' html[data-mygo-compact] [data-mygo-composer] textarea {' +
+    ' min-height: 32px !important; height: 32px !important;' +
+    ' max-height: 32px !important; padding-top: 6px !important;' +
+    ' padding-bottom: 2px !important; padding-right: 104px !important; }' +
+    ' html[data-mygo-compact] [data-mygo-composer] [data-mygo-chip] {' +
+    ' display: none !important; }' +
+    ' html[data-mygo-compact] [data-mygo-composer] [data-mygo-tools] {' +
+    ' position: absolute !important; right: 10px !important;' +
+    ' bottom: 6px !important; height: 32px !important; min-height: 0' +
+    ' !important; width: auto !important; padding: 0 !important;' +
+    ' background: transparent !important; }';
+  (document.head || document.documentElement).appendChild(compactStyle);
+  var compactOn = false;
+  var lastFocusAt = 0;
+  function tagComposer() {
+    var ta = document.querySelector('textarea');
+    if (!ta || ta.__mygoTagged) return;
+    // 输入卡片 = textarea 祖先里第一个圆角 >= 16 的容器。
+    var card = ta.parentElement;
+    while (card && card !== document.body &&
+        parseFloat(getComputedStyle(card).borderRadius) < 16) {
+      card = card.parentElement;
+    }
+    if (!card || card === document.body) return;
+    ta.__mygoTagged = 1;
+    card.setAttribute('data-mygo-composer', '');
+    var w = ta.parentElement;
+    while (w && w !== card) {
+      w.setAttribute('data-mygo-area', '');
+      w = w.parentElement;
+    }
+    // 芯片（深度思考/智能搜索）及其外壳标记隐藏；包含芯片、高<=80 的
+    // 最外层 = 工具排（含附件/发送按钮）。
+    var all = card.querySelectorAll('*');
+    for (var i = 0; i < all.length; i++) {
+      var t = (all[i].textContent || '').trim();
+      if (t !== '深度思考' && t !== '智能搜索') continue;
+      all[i].setAttribute('data-mygo-chip', '');
+      if (all[i].parentElement) all[i].parentElement.setAttribute('data-mygo-chip', '');
+      var row = all[i].parentElement, best = row;
+      while (row && row !== card) {
+        if (row.getBoundingClientRect().height > 80) break;
+        best = row;
+        row = row.parentElement;
+      }
+      if (best) best.setAttribute('data-mygo-tools', '');
+    }
+  }
+  function compactState() {
+    try {
+      tagComposer();
+      var ta = document.querySelector('textarea');
+      var card = ta && ta.closest('[data-mygo-composer]');
+      // 启动时输入框自带 autofocus：聚焦只在 2.5 秒内保护展开（点了才
+      // 算），否则滚动看历史时永远收不起来；有文字时也不收缩。
+      var justFocused = !!(card && card.contains(document.activeElement)) &&
+        (Date.now() - lastFocusAt) < 2500;
+      var hasText = !!(ta && ta.value && ta.value.trim());
+      var sc = window.__mygoScrollEl;
+      var dist = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight
+        : document.documentElement.scrollHeight - window.scrollY - window.innerHeight;
+      var want = !justFocused && !hasText && dist > 150;
+      // 页面会覆写 html.className（notranslate 等），类名会被冲掉：
+      // 改用属性标记并自愈补挂。
+      var html = document.documentElement;
+      if (want !== compactOn || html.hasAttribute('data-mygo-compact') !== want) {
+        compactOn = want;
+        if (want) html.setAttribute('data-mygo-compact', '');
+        else html.removeAttribute('data-mygo-compact');
+      }
+    } catch (e) {}
+  }
+  document.addEventListener('scroll', function (e) {
+    var t = e.target;
+    if (t && t.nodeType === 1 && t.scrollHeight - t.clientHeight > 500) {
+      window.__mygoScrollEl = t;
+    }
+    compactState();
+  }, true);
+  document.addEventListener('focusin', function () {
+    lastFocusAt = Date.now();
+    compactState();
+  });
+  document.addEventListener('focusout', function () {
+    setTimeout(compactState, 80);
+  });
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', run);
   } else {
@@ -1252,16 +1346,18 @@ func (a *app) startWindow() {
 
 	// 调试探针：MYGO_DEBUG_GLASS 置位时把页面状态打到日志。
 	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
-		time.AfterFunc(12*time.Second, func() {
-			_, _ = p.Eval(`JSON.stringify((() => { window.__mygoGlassSeen = []; if (!window.__mygoGlassObs) { window.__mygoGlassObs = new MutationObserver(function () { for (const el of document.querySelectorAll('body *')) { const cs = getComputedStyle(el); if (cs.position !== 'fixed' && cs.position !== 'absolute') continue; const r = el.getBoundingClientRect(); if (r.width < 8 || r.height < 8) continue; const paint = (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') || (cs.boxShadow && cs.boxShadow !== 'none'); if (!paint) continue; const key = el.tagName + '.' + String(el.className).slice(0, 18); const rec = key + '|' + cs.position + '|' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' + Math.round(r.width) + 'x' + Math.round(r.height) + '|' + cs.backgroundColor.slice(0, 22); if (window.__mygoGlassSeen.indexOf(rec) === -1 && window.__mygoGlassSeen.length < 30) window.__mygoGlassSeen.push(rec); } }); window.__mygoGlassObs.observe(document.body, {childList: true, subtree: true, attributes: true}); } return 'installed'; })())`)
+		dump := func(tag string) {
+			res, err := p.Eval(`JSON.stringify((() => { const c = document.querySelector('[data-mygo-composer]'); const sc = window.__mygoScrollEl; const dist = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight : document.documentElement.scrollHeight - window.scrollY - window.innerHeight; return {compact: document.documentElement.hasAttribute('data-mygo-compact'), h: c ? Math.round(c.getBoundingClientRect().height) : -1, dist: Math.round(dist)}; })())`)
+			log.Printf("GLASS_COMPACT_%s: err=%v res=%v", tag, err, res)
+		}
+		time.AfterFunc(18*time.Second, func() {
+			_, _ = p.Eval(`(function(){ const sc = document.querySelector('.ds-virtual-list') || document.scrollingElement; sc.scrollTop = 400; window.scrollTo(0, 400); })()`)
 		})
-		time.AfterFunc(17*time.Second, func() {
-			_, _ = p.Eval(`(function s(i){ window.scrollBy(0, 120); if (i > 0) setTimeout(function(){ s(i - 1); }, 120); })(25)`)
+		time.AfterFunc(20*time.Second, func() { dump("SCROLLED") })
+		time.AfterFunc(22*time.Second, func() {
+			_, _ = p.Eval(`(function(){ const ta = document.querySelector('textarea'); if (ta) ta.focus(); })()`)
 		})
-		time.AfterFunc(24*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify(window.__mygoGlassSeen || [])`)
-			log.Printf("GLASS_SEEN: err=%v res=%v", err, res)
-		})
+		time.AfterFunc(24*time.Second, func() { dump("FOCUSED") })
 	}
 
 	// 页面请求新窗口时：DeepSeek 的链接在当前窗口打开，
