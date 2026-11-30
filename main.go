@@ -400,24 +400,55 @@ const glassScript = `(function () {
     rebuildPseudo();
   }
   function markDrag() {
-    var bar = null;
+    // 顶部拖拽条：只有「顶部附近的窄条」（top≤8、高≤64、宽≥90%）能拖动
+    // 窗口，其余区域交还页面（可选中文字）。关键坑：SPA 骨架期的小容器
+    // （甚至 body）会在首扫时被误标，长满全页后整页拖窗口、文字全选不了
+    // ——所以每次按当前几何复核，不合格立即撤销。
+    var bar = document.__mygoDragBar;
+    if (bar && bar.isConnected) {
+      var r = bar.getBoundingClientRect();
+      if (r.top <= 8 && r.height >= 20 && r.height <= 64 && r.width >= window.innerWidth * 0.9) {
+        return; // 仍然合格
+      }
+      bar.style.removeProperty('--app-region');
+      if (bar.__mygoPadLeft != null) {
+        bar.style.setProperty('padding-left', bar.__mygoPadLeft);
+        bar.__mygoPadLeft = null;
+      }
+      bar.__mygoDragged = false;
+      document.__mygoDragBar = null;
+    } else if (bar) {
+      document.__mygoDragBar = null;
+    }
+    // 全量搜索限频：没找到时每秒最多试一次，避免重绘风暴里反复全搜。
+    var now = Date.now();
+    if (document.__mygoDragLast && now - document.__mygoDragLast < 1000) return;
+    document.__mygoDragLast = now;
+    var found = null;
     var probes = document.querySelectorAll('.ds-button, [role="button"], button, a');
-    for (var i = 0; i < probes.length && !bar; i++) {
-      var r = probes[i].getBoundingClientRect();
-      if (r.width === 0 || r.top > 32) continue;
-      for (var p = probes[i].parentElement; p; p = p.parentElement) {
+    for (var i = 0; i < probes.length && !found; i++) {
+      var rr = probes[i].getBoundingClientRect();
+      if (rr.width === 0 || rr.top > 32) continue;
+      for (var p = probes[i].parentElement; p && p !== document.body; p = p.parentElement) {
         var pr = p.getBoundingClientRect();
-        if (pr.top <= 8 && pr.height <= 96 && pr.width >= window.innerWidth * 0.9) {
-          bar = p;
+        if (pr.top <= 8 && pr.height >= 20 && pr.height <= 64 && pr.width >= window.innerWidth * 0.9) {
+          found = p;
           break;
         }
       }
     }
-    if (!bar || bar.__mygoDragged) return;
-    bar.__mygoDragged = true;
-    bar.style.setProperty('--app-region', 'drag');
-    var pl = getComputedStyle(bar).paddingLeft;
-    bar.style.setProperty('padding-left',
+    if (!found || found === document.body || found === document.documentElement) return;
+    document.__mygoDragBar = found;
+    found.__mygoDragged = true;
+    found.__mygoPadLeft = found.style.paddingLeft;
+    found.style.setProperty('--app-region', 'drag');
+    // 条内按钮/链接/输入保持可点、文字可选。
+    var inner = found.querySelectorAll('button, a, input, textarea, [role="button"], .ds-button');
+    for (var j = 0; j < inner.length; j++) {
+      inner[j].style.setProperty('--app-region', 'no-drag');
+    }
+    var pl = getComputedStyle(found).paddingLeft;
+    found.style.setProperty('padding-left',
       'calc(var(--mygo-titlebar-inset-left, 0px) + ' + pl + ')');
   }
   function run() {
@@ -731,6 +762,7 @@ const glassScript = `(function () {
     if (overflow) setTimeout(processQueue, 60);
     clearWriting();
     rebuildPseudo();
+    markDrag(); // 拖拽条几何复核（已标记时只读一次 rect，廉价）
     // 增量刷新后磨砂底必须跟着更新：启动时全扫发生在骨架屏上，SPA 长出
     // 真界面后颜色只在增量里出现——不更新就停在骨架色，直到下次拖滑块。
     pruneStats();
@@ -1693,7 +1725,7 @@ func (a *app) startWindow() {
 			log.Printf("GLASS_COMPACT_%s: err=%v res=%v", tag, err, res)
 		}
 		time.AfterFunc(15*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify((() => { const v = document.getElementById('__mygo-veil'); return {faded: (window.__mygoGlassStats||{}).faded, veilOp: v ? v.style.opacity : '', veilCol: v ? v.style.backgroundColor : '', strength: window.__mygoGlassInit}; })())`)
+			res, err := p.Eval(`JSON.stringify((() => { const v = document.getElementById('__mygo-veil'); const b = document.__mygoDragBar; return {faded: (window.__mygoGlassStats||{}).faded, veilOp: v ? v.style.opacity : '', veilCol: v ? v.style.backgroundColor : '', strength: window.__mygoGlassInit, dragBar: b ? (b.tagName + '.' + String(b.className).slice(0, 16) + '@h' + Math.round(b.getBoundingClientRect().height)) : 'none', bodyDrag: document.body.style.getPropertyValue('--app-region')}; })())`)
 			log.Printf("GLASS_STARTUP: err=%v res=%v", err, res)
 		})
 		time.AfterFunc(700*time.Millisecond, func() {
