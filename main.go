@@ -825,6 +825,7 @@ type app struct {
 	title      string       // 当前对话标题（页面标题）
 	currentURL string       // 当前页面地址
 	loading    bool         // 页面尚未就绪时显示载入提示
+	loadErr    string       // 页面未能显示时的诊断信息（原生层呈现）
 	quitting   bool         // 为 true 时放行窗口关闭（退出路径）
 }
 
@@ -1151,6 +1152,16 @@ func (a *app) view(c *ui.Context) {
 				ui.Text(c, "正在载入 DeepSeek…").FontSize(13).TextColor(c.Theme().TextMuted)
 			})
 		}
+		// 页面没能显示时，直接把诊断信息画在窗口上：Windows 端 WebView
+		// 渲染失败时窗口只剩透明，必须由原生层出面说明发生了什么。
+		if a.loadErr != "" {
+			ui.Box(c).Absolute().Fill().Center().Children(func() {
+				ui.Column(c).Gap(10).Padding(32).Children(func() {
+					ui.Text(c, "页面未能显示").FontSize(15)
+					ui.Text(c, a.loadErr).FontSize(11).TextColor(c.Theme().TextMuted)
+				})
+			})
+		}
 	})
 }
 
@@ -1240,10 +1251,19 @@ func (a *app) startWindow() {
 		Content:           ui.View(a.view),
 	})
 	a.loading = true // 页面就绪前显示载入提示
-	// 兜底：15 秒后无论如何撤下载入提示，避免卡住。
+	// 兜底：15 秒后无论如何撤下载入提示；页面仍未就绪时亮出诊断信息。
 	time.AfterFunc(15*time.Second, func() {
 		if a.loading {
 			a.loading = false
+			state := "webview 未创建"
+			if a.page != nil {
+				if res, err := a.page.Eval(`JSON.stringify({ready: document.readyState, url: location.href, title: document.title, bodyLen: document.body ? document.body.innerHTML.length : -1})`); err == nil {
+					state = fmt.Sprintf("%v", res)
+				} else {
+					state = "页面状态读取失败: " + err.Error()
+				}
+			}
+			a.loadErr = "页面在 15 秒内未就绪。\n诊断：" + state + "\n\n请检查网络后重开窗口重试；\n或把 exe 旁的 deepseek-debug.log 与\ndeepseek-screen-*.png 发回反馈。"
 			if a.win != nil && !a.win.IsDestroyed() {
 				a.win.Invalidate()
 			}
@@ -1280,6 +1300,9 @@ func (a *app) startWindow() {
 	})
 	if err != nil {
 		log.Printf("创建 webview 失败: %v", err)
+		a.loading = false
+		a.loadErr = fmt.Sprintf("WebView 创建失败：%v\n\n常见原因：系统缺少 WebView2 运行时\n（精简版 Win11 常见）。请安装 WebView2 Runtime：\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\n或把 exe 旁的 deepseek-debug.log 发回反馈。", err)
+		a.win.Invalidate()
 		return
 	}
 	a.wv = wv
@@ -1314,6 +1337,15 @@ func (a *app) startWindow() {
 		if isSessionURL(url) {
 			noteSession(url, a.title)
 			saveState()
+		}
+	})
+	// 导航失败：亮出错误（加载文字消失后不再默默留白）。
+	p.OnDidFailLoad(func(e *mygo.LoadError) {
+		log.Printf("页面加载失败: %v", e)
+		if a.title == "" {
+			a.loading = false
+			a.loadErr = fmt.Sprintf("页面加载失败：%v\n\n请检查网络后重开窗口重试；\n或把 exe 旁的 deepseek-debug.log 发回反馈。", e)
+			a.win.Invalidate()
 		}
 	})
 	// 诊断探针：4s/10s 记录页面状态并把 webview 截图存到 exe 旁，
