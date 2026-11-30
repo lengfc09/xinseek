@@ -436,6 +436,46 @@ func recentSnapshot() []sessionEntry {
 	return out
 }
 
+// scrapedLink 是从 DeepSeek 侧边栏抓到的一条会话链接。
+type scrapedLink struct {
+	U string `json:"u"`
+	T string `json:"t"`
+}
+
+// mergeScraped 把侧边栏抓取到的会话并入最近列表（已有的不动，
+// 新条目按侧边栏顺序追加在尾部，整体截断到 maxRecent）。
+// 返回是否有变更（调用方负责 saveState，避免持锁写盘）。
+func mergeScraped(links []scrapedLink) bool {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	changed := false
+	for _, l := range links {
+		if !isSessionURL(l.U) {
+			continue
+		}
+		title := strings.TrimSpace(l.T)
+		if title == "" {
+			continue
+		}
+		found := false
+		for _, e := range state.Recent {
+			if e.URL == l.U {
+				found = true
+				break
+			}
+		}
+		if !found {
+			state.Recent = append(state.Recent, sessionEntry{URL: l.U, Title: title})
+			changed = true
+		}
+	}
+	if len(state.Recent) > maxRecent {
+		state.Recent = state.Recent[:maxRecent]
+		changed = true
+	}
+	return changed
+}
+
 // demoFlyoutOnStart 仅供 e2e 构建（automation_e2e.go）置位：启动后自动
 // 弹出托盘面板以便截图验证；正式构建恒为 false。
 var demoFlyoutOnStart bool
@@ -944,6 +984,51 @@ func (a *app) startWindow() {
 			saveState()
 		}
 	})
+	// SPA 会话切换是 pushState，不触发 OnDidNavigate；侧边栏链接才是
+	// 「最近会话」的权威来源。每 3 秒读一次地址与侧边栏会话链接：
+	// 地址变化时记入最近列表，侧边栏新会话并入列表尾部。
+	w := a.win
+	go func() {
+		tick := time.NewTicker(3 * time.Second)
+		defer tick.Stop()
+		for range tick.C {
+			if w.IsDestroyed() {
+				return
+			}
+			res, err := p.Eval(`JSON.stringify({href: location.href, links: (function(){ var out = [], seen = {}; var els = document.querySelectorAll('a[href*="/a/"]'); for (var i = 0; i < els.length && out.length < 20; i++) { var u = els[i].href; var t = (els[i].textContent || '').trim().slice(0, 40); if (!seen[u] && t) { seen[u] = 1; out.push({u: u, t: t}); } } return out; })()})`)
+			if err != nil {
+				continue
+			}
+			s, _ := res.(string)
+			if s == "" {
+				s = fmt.Sprintf("%v", res)
+			}
+			var payload struct {
+				Href  string        `json:"href"`
+				Links []scrapedLink `json:"links"`
+			}
+			if json.Unmarshal([]byte(s), &payload) != nil {
+				continue
+			}
+			changed := false
+			if payload.Href != "" && payload.Href != a.currentURL {
+				a.currentURL = payload.Href
+				if isSessionURL(payload.Href) {
+					noteSession(payload.Href, a.title)
+					changed = true
+				}
+			}
+			if mergeScraped(payload.Links) {
+				changed = true
+			}
+			if changed {
+				saveState()
+				if a.win != nil && !a.win.IsDestroyed() {
+					a.win.Invalidate()
+				}
+			}
+		}
+	}()
 	// 首屏兜底：延迟补发一次，覆盖 SPA 慢挂载；脚本幂等。
 	time.AfterFunc(3*time.Second, injectGlass)
 
