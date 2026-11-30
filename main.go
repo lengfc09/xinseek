@@ -751,7 +751,7 @@ const glassScript = `(function () {
       }
     }
     clearTimeout(queueT);
-    queueT = setTimeout(processQueue, 300);
+    queueT = setTimeout(processQueue, 200);
   }).observe(document.documentElement, {
     childList: true, subtree: true,
     attributes: true, attributeFilter: ['class', 'style']
@@ -1671,7 +1671,17 @@ func (a *app) startWindow() {
 		}
 	}()
 	// 首屏兜底：延迟补发一次，覆盖 SPA 慢挂载；脚本幂等。
-	time.AfterFunc(3*time.Second, injectGlass)
+	// 尽早注入玻璃脚本：页面首帧前就带上保存的玻璃状态，避免启动后
+	// 先看到原版、几秒后才"跳"到保存值。脚本幂等（__mygoGlassOn 守卫），
+	// 重复注入无副作用；页面尚无 JS 上下文时 Eval 报错，静默重试即可。
+	for _, ms := range []int{200, 600, 1200, 2500, 4000} {
+		ms := ms
+		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
+			if _, err := p.Eval(preload); err != nil && ms >= 2500 {
+				log.Printf("注入玻璃脚本失败: %v", err)
+			}
+		})
+	}
 
 	// 调试探针：MYGO_DEBUG_GLASS 置位时把页面状态打到日志。
 	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
@@ -1682,6 +1692,10 @@ func (a *app) startWindow() {
 		time.AfterFunc(15*time.Second, func() {
 			res, err := p.Eval(`JSON.stringify((() => { const v = document.getElementById('__mygo-veil'); return {faded: (window.__mygoGlassStats||{}).faded, veilOp: v ? v.style.opacity : '', veilCol: v ? v.style.backgroundColor : '', strength: window.__mygoGlassInit}; })())`)
 			log.Printf("GLASS_STARTUP: err=%v res=%v", err, res)
+		})
+		time.AfterFunc(1300*time.Millisecond, func() {
+			res, err := p.Eval(`JSON.stringify({on: !!window.__mygoGlassOn, ready: document.readyState, strength: window.__mygoGlassInit})`)
+			log.Printf("GLASS_EARLY: err=%v res=%v", err, res)
 		})
 		time.AfterFunc(18*time.Second, func() {
 			_, _ = p.Eval(`(function(){ const sc = document.querySelector('.ds-virtual-list') || document.scrollingElement; sc.scrollTop = 400; window.scrollTo(0, 400); })()`)
