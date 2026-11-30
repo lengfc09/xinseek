@@ -317,6 +317,9 @@ const glassScript = `(function () {
         s.textContent = 'html::before, html::after,' +
           ' body::before, body::after { background: transparent !important;' +
           ' background-image: none !important; }' +
+          // 主题切换收敛期间禁掉一切过渡，颜色瞬时到位（平时不影响动画）。
+          ' html.__mygo-retheme *, html.__mygo-retheme *::before,' +
+          ' html.__mygo-retheme *::after { transition: none !important; }' +
           // 滚动条轨道/角落清零，滑块给半透明，去掉白条痕迹。
           ' ::-webkit-scrollbar, ::-webkit-scrollbar-track,' +
           ' ::-webkit-scrollbar-corner { background: transparent !important; }' +
@@ -361,6 +364,26 @@ const glassScript = `(function () {
     strength = Math.max(0, Math.min(1, v));
     run();
   };
+  // burst 主题切换快速收敛：页面重绘是渐进的，内联底色要等周期扫描才
+  // 刷新，会显得"一步一步"变色。切主题后连跑几轮把颜色一次拉齐，期间
+  // 禁掉过渡动画。
+  function burst() {
+    try {
+      document.documentElement.classList.add('__mygo-retheme');
+    } catch (e) {}
+    run();
+    [120, 350, 800, 1600].forEach(function (d) { setTimeout(run, d); });
+    setTimeout(function () {
+      try {
+        document.documentElement.classList.remove('__mygo-retheme');
+      } catch (e) {}
+    }, 2200);
+  }
+  try {
+    var mq = matchMedia('(prefers-color-scheme: dark)');
+    if (mq.addEventListener) mq.addEventListener('change', burst);
+    else if (mq.addListener) mq.addListener(burst);
+  } catch (e) {}
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', run);
   } else {
