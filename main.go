@@ -1236,16 +1236,13 @@ func (a *app) startWindow() {
 	lastURL := state.URL
 	stateMu.Unlock()
 
-	// 窗口玻璃模式：macOS 默认整窗玻璃（Transparent + VibrancyGlass）。
-	// Windows 默认保守模式——Transparent+Vibrancy 的窗口与 WebView2 的
-	// 组合在两台真机上引擎都无法就绪。DEEPSEEK_GLASS_WINDOW=full|transparent
-	// 可切回玻璃窗口做实验。
+	// 窗口玻璃模式：默认整窗玻璃（Transparent + VibrancyGlass）。
+	// Windows 上与 WebView2 的组合有兼容性风险（两台删过 Edge 的机器
+	// 引擎起不来，归因未定），留 DEEPSEEK_GLASS_WINDOW=safe 后手：普通
+	// 不透明窗口 + 标准 WebView，排查/应急时用。
 	glassMode := "full"
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" && os.Getenv("DEEPSEEK_GLASS_WINDOW") == "safe" {
 		glassMode = "safe"
-		if v := os.Getenv("DEEPSEEK_GLASS_WINDOW"); v != "" {
-			glassMode = v
-		}
 	}
 	log.Printf("窗口玻璃模式: %s", glassMode)
 	wopts := mygo.WindowOptions{
@@ -1394,22 +1391,24 @@ func (a *app) startWindow() {
 			a.win.Invalidate()
 		}
 	})
-	// 诊断探针：4s/10s 记录页面状态并把 webview 截图存到 exe 旁，
-	// Windows 白屏问题靠日志 + 截图定位（正常运行开销可忽略）。
-	probe := func(tag string) {
-		res, err := p.Eval(`JSON.stringify({ready: document.readyState, url: location.href, title: document.title, bodyLen: document.body ? document.body.innerHTML.length : -1, text: document.body ? document.body.innerText.slice(0, 60) : '', strength: window.__mygoGlassInit, plat: window.__mygoPlatform, veil: !!document.getElementById('__mygo-veil')})`)
-		log.Printf("PROBE[%s]: err=%v res=%v", tag, err, res)
-		if png, err2 := a.wv.CapturePage(); err2 == nil && len(png) > 0 {
-			if exe, e := os.Executable(); e == nil {
-				_ = os.WriteFile(filepath.Join(filepath.Dir(exe),
-					"deepseek-screen-"+tag+".png"), png, 0o644)
+	// 诊断探针（仅 Windows）：4s/10s 记录页面状态并把 webview 截图存到
+	// exe 旁，白屏问题靠日志 + 截图定位（正常运行开销可忽略）。
+	if runtime.GOOS == "windows" {
+		probe := func(tag string) {
+			res, err := p.Eval(`JSON.stringify({ready: document.readyState, url: location.href, title: document.title, bodyLen: document.body ? document.body.innerHTML.length : -1, text: document.body ? document.body.innerText.slice(0, 60) : '', strength: window.__mygoGlassInit, plat: window.__mygoPlatform, veil: !!document.getElementById('__mygo-veil')})`)
+			log.Printf("PROBE[%s]: err=%v res=%v", tag, err, res)
+			if png, err2 := a.wv.CapturePage(); err2 == nil && len(png) > 0 {
+				if exe, e := os.Executable(); e == nil {
+					_ = os.WriteFile(filepath.Join(filepath.Dir(exe),
+						"deepseek-screen-"+tag+".png"), png, 0o644)
+				}
+			} else {
+				log.Printf("PROBE[%s] 截图失败: %v", tag, err2)
 			}
-		} else {
-			log.Printf("PROBE[%s] 截图失败: %v", tag, err2)
 		}
+		time.AfterFunc(4*time.Second, func() { probe("4s") })
+		time.AfterFunc(10*time.Second, func() { probe("10s") })
 	}
-	time.AfterFunc(4*time.Second, func() { probe("4s") })
-	time.AfterFunc(10*time.Second, func() { probe("10s") })
 	// SPA 会话切换是 pushState，不触发 OnDidNavigate；侧边栏链接才是
 	// 「最近会话」的权威来源。每 3 秒读一次地址与侧边栏会话链接：
 	// 地址变化时记入最近列表，侧边栏新会话并入列表尾部。
@@ -1583,7 +1582,11 @@ func webview2Present() bool {
 }
 
 func main() {
-	initFileLog()
+	if runtime.GOOS == "windows" {
+		// 诊断日志只在 Windows 端开：mac 发行版保持干净。Windows 发行
+		// 版没有控制台，出问题时靠 exe 旁的 deepseek-debug.log 诊断。
+		initFileLog()
+	}
 	if runtime.GOOS == "windows" && os.Getenv("WEBVIEW2_USER_DATA_FOLDER") == "" {
 		// WebView2 要一个可写的数据目录，默认位置可能无权限（如
 		// Program Files），引擎会静默不启动。显式指到 LOCALAPPDATA。
