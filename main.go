@@ -1,0 +1,1076 @@
+// DeepSeek for macOS, built with MyGo's native UI.
+//
+// 架构（参考 https://mygo.run/zh/docs）：
+//   - 原生 UI 窗口（mygo.WindowOptions.Content: ui.View），由 Metal 绘制；
+//   - 窗口内容区是一个 WebView（Window.NewWebView，系统 WKWebView），
+//     加载并复用 DeepSeek 免费网页版，不接入自有模型或付费 API；
+//   - 主窗口整块 Liquid Glass：Transparent + VibrancyGlass，网页底色由
+//     注入 CSS 打透明，DeepSeek 内容浮在整块玻璃上；无自绘标题栏、
+//     无红绿灯（HideWindowButtons），纯内容窗口；拖拽走页面顶栏
+//     （--app-region: drag，区内按钮保持可点击）；
+//   - 托盘左键弹出玻璃弹出层（NewFlyout + NSPopover）：最近会话与快捷入口；
+//     右键弹出菜单；
+//   - 设置窗口（VibrancySidebar 材质）：启动恢复、页面跟随系统主题、窗口置顶；
+//   - 快捷键（应用菜单注册）：⌘N 新对话、⌘B 切换网页侧栏、⌘W 关闭窗口、
+//     ⌘R 重新载入、⌘[ / ⌘] 前进后退、⌘, 设置、⌘T 置顶。⌘N/⌘B 通过注入 JS
+//     驱动 DeepSeek 自己的按钮（选择器经真实登录态页面探测确认：按图标
+//     SVG 路径与按钮文案匹配，两态通用），找不到时回退为页面导航。
+package main
+
+import (
+	_ "embed"
+	"encoding/json"
+	"fmt"
+	"log"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+)
+
+//go:embed tray-icon.png
+var trayIconPNG []byte
+
+const (
+	appTitle    = "DeepSeek"
+	appVersion  = "0.2.0"
+	deepseekURL = "https://chat.deepseek.com/"
+	titleBarH   = 34 // inset 标题栏高度（紧凑）
+	maxRecent   = 8  // 最近会话条数上限
+)
+
+// userAgent 采用 macOS Safari 的标识，使 DeepSeek 网页版按桌面浏览器的方式工作。
+const userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
+	"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+
+// themeFixScript 在页面脚本前把 DeepSeek 的主题偏好（localStorage 的
+// __appKit_<id>_themePreference）强制为 system，使页面跟随系统深浅色。
+// 「页面跟随系统主题」设置关闭时不注入。
+const themeFixScript = `(function () {
+  try {
+    Object.keys(localStorage).forEach(function (k) {
+      if (k.indexOf('_themePreference') !== -1) {
+        localStorage.setItem(k, 'system');
+      }
+    });
+  } catch (e) {}
+})()`
+
+// glassScript 让 DeepSeek 页面浮在窗口玻璃上：所有底色（页面背景、
+// 结构容器、输入框、按钮胶囊、聊天气泡等一切元素）按（1 - 玻璃强度）
+// 统一渐变不透明度——0% 为原版实心外观，100% 全透明，中间连续过渡；
+// 窗口玻璃的模糊从半透明底色里透出，整页呈磨砂玻璃感。
+//
+// SPA 重绘由 MutationObserver 与定时扫描兜底。
+const glassScript = `(function () {
+  if (window.__mygoGlassOn) return; // 幂等：重复注入不叠加
+  window.__mygoGlassOn = 1;
+  var stats = window.__mygoGlassStats = {faded: 0};
+  // 玻璃强度 0~1：0 = 原版实心外观（恢复页面原色），1 = 全玻璃。
+  var strength = (typeof window.__mygoGlassInit === 'number') ? window.__mygoGlassInit : 0.5;
+  var touched = [];
+  function parseRGBA(c) {
+    var m = /rgba?\(([^)]+)\)/.exec(c || '');
+    if (!m) return null;
+    var p = m[1].split(',').map(function (s) { return parseFloat(s); });
+    return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
+  }
+  function touch(el) {
+    if (!el.__mygoTouched) {
+      el.__mygoTouched = true;
+      el.__mygoBgInline = el.style.backgroundColor;
+      el.__mygoImgInline = el.style.backgroundImage;
+      touched.push(el);
+    }
+  }
+  function restore(el) {
+    if (!el.__mygoTouched) return;
+    el.__mygoTouched = false;
+    if (el.__mygoBgInline) el.style.setProperty('background-color', el.__mygoBgInline);
+    else el.style.removeProperty('background-color');
+    if (el.__mygoImgInline) el.style.setProperty('background-image', el.__mygoImgInline);
+    else el.style.removeProperty('background-image');
+  }
+  // fade 把元素底色按（1 - 强度）渐变。每轮先撤掉上一次的内联覆盖、
+  // 重新读主题的真实底色再渐变——否则系统主题切换后，getComputedStyle
+  // 读回的是我们自己写入的旧颜色并自我固化，背景永远停在旧主题。
+  // alpha 是【原 alpha × (1-强度)】：DeepSeek 的 hover/吸顶条常用
+  // rgba(0,0,0,0.0x) 微透明遮罩，直接把 alpha 换成 0.6 会把浅遮罩
+  // 放大成大黑块。
+  function fade(el) {
+    var k = 1 - strength;
+    touch(el);
+    el.style.removeProperty('background-color');
+    el.style.removeProperty('background-image');
+    var cs = getComputedStyle(el);
+    var rgba = parseRGBA(cs.backgroundColor);
+    if (rgba) {
+      // 吸顶/悬浮条的底色是遮挡滚动内容的遮罩，原设计与页面底色同色
+      // （隐形）；玻璃化后页面底色没了，渐变的遮罩反而显形成一条色带。
+      // 这类（sticky/fixed）在强度>0 时直接清零，不按比例渐变。
+      var mask = cs.position === 'sticky' || cs.position === 'fixed';
+      var a = mask ? 0 : rgba[3] * k;
+      el.style.setProperty('background-color',
+        'rgba(' + rgba[0] + ',' + rgba[1] + ',' + rgba[2] + ',' +
+        a.toFixed(3) + ')', 'important');
+      stats.faded++;
+    } else if (k <= 0.001) {
+      el.style.setProperty('background-color', 'transparent', 'important');
+    }
+    if (cs.backgroundImage && cs.backgroundImage !== 'none') {
+      el.style.setProperty('background-image', 'none', 'important');
+    }
+  }
+  function sweep() {
+    if (strength <= 0) {
+      // 强度 0：恢复原版外观（撤销所有内联改动，页面自绘原色）。
+      for (var i = 0; i < touched.length; i++) restore(touched[i]);
+      touched = [];
+      stats.faded = 0;
+      return;
+    }
+    var els = document.querySelectorAll('html, body, body *');
+    for (var i = 0; i < els.length; i++) {
+      try {
+        var el = els[i];
+        var r = el.getBoundingClientRect();
+        if (r.width === 0 && r.height === 0) continue;
+        var cs = getComputedStyle(el);
+        var painted =
+          (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
+          (cs.backgroundImage && cs.backgroundImage !== 'none');
+        if (!painted) continue;
+        fade(el);
+      } catch (e) {
+        if (!stats.err) stats.err = String(e);
+      }
+    }
+  }
+  function markDrag() {
+    var bar = null;
+    var probes = document.querySelectorAll('.ds-button, [role="button"], button, a');
+    for (var i = 0; i < probes.length && !bar; i++) {
+      var r = probes[i].getBoundingClientRect();
+      if (r.width === 0 || r.top > 32) continue;
+      for (var p = probes[i].parentElement; p; p = p.parentElement) {
+        var pr = p.getBoundingClientRect();
+        if (pr.top <= 8 && pr.height <= 96 && pr.width >= window.innerWidth * 0.9) {
+          bar = p;
+          break;
+        }
+      }
+    }
+    if (!bar || bar.__mygoDragged) return;
+    bar.__mygoDragged = true;
+    bar.style.setProperty('--app-region', 'drag');
+    var pl = getComputedStyle(bar).paddingLeft;
+    bar.style.setProperty('padding-left',
+      'calc(var(--mygo-titlebar-inset-left, 0px) + ' + pl + ')');
+  }
+  function run() {
+    try {
+      if (!document.__mygoGlassStyled) {
+        document.__mygoGlassStyled = true;
+        var s = document.createElement('style');
+        s.textContent = 'html::before, html::after,' +
+          ' body::before, body::after { background: transparent !important;' +
+          ' background-image: none !important; }';
+        (document.head || document.documentElement).appendChild(s);
+        document.__mygoGlassStyle = s;
+      }
+      if (document.__mygoGlassStyle) {
+        document.__mygoGlassStyle.disabled = strength <= 0;
+      }
+      sweep();
+      markDrag();
+    } catch (e) {}
+  }
+  // __mygoGlassSetStrength：设置窗口的玻璃强度滑动条实时调用（0~1）。
+  window.__mygoGlassSetStrength = function (v) {
+    strength = Math.max(0, Math.min(1, v));
+    run();
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', run);
+  } else {
+    run();
+  }
+  var t = 0;
+  new MutationObserver(function () {
+    clearTimeout(t);
+    t = setTimeout(run, 300);
+  }).observe(document.documentElement, {
+    childList: true, subtree: true,
+    attributes: true, attributeFilter: ['class', 'style']
+  });
+  setInterval(run, 1500);
+})()`
+
+// glassDebugScript 仅在 MYGO_DEBUG_GLASS 置位时附加：把玻璃注入的运行
+// 统计写进 document.title（窗口标题随之同步），供 mygo-automation 从
+// 外部读取，判断脚本是否执行、清了多少、是否还有大块底色残留。
+const glassDebugScript = `
+setInterval(function () {
+  try {
+    var s = window.__mygoGlassStats || {};
+    var big = 0, who = '', v = window.innerWidth * window.innerHeight;
+    var els = document.querySelectorAll('body *');
+    for (var i = 0; i < els.length; i++) {
+      var r = els[i].getBoundingClientRect();
+      if (r.width * r.height >= 0.25 * v) {
+        var m = /rgba?\(([^)]+)\)/.exec(getComputedStyle(els[i]).backgroundColor || '');
+        var p = m ? m[1].split(',') : [];
+        var alpha = (p.length > 3) ? parseFloat(p[3]) : 1;
+        if (m && alpha > 0.001 && !who) {
+          who = els[i].tagName + '.' + String(els[i].className || '').slice(0, 20) +
+            '@' + alpha.toFixed(2);
+        }
+        if (m && alpha > 0.85) big++;
+      }
+    }
+    document.title = '[g ' + (window.__mygoGlassOn ? 1 : 0) +
+      ' f=' + (s.faded || 0) + ' big=' + big + ' ' + who + ']';
+  } catch (e) {
+    document.title = '[g err:' + e + ']';
+  }
+}, 2000);`
+
+// ---------------- 页面注入脚本 ----------------
+
+// clickBy 遍历页面中可点击元素执行匹配，返回命中并点击的元素。
+// DeepSeek 的按钮是 div.ds-button（无 aria-label、无文字、纯图标），
+// 因此图标按钮按其 SVG path 的 d 属性前缀识别（PanelLeft = 侧栏开关，
+// 方框铅笔 = 开启新对话），带文字的按钮按文案识别。以下脚本注入页面执行。
+const toggleSiderScript = `
+(function () {
+  function visible(el) {
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  var els = document.querySelectorAll('.ds-button');
+  for (var i = 0; i < els.length; i++) {
+    if (!visible(els[i])) continue;
+    var p = els[i].querySelector('svg path');
+    if (p && (p.getAttribute('d') || '').indexOf('M9.67272 0.522841') === 0) {
+      els[i].click();
+      return 'icon';
+    }
+  }
+  var kw = ['收起边栏', '打开边栏', '展开边栏', 'Close sidebar', 'Open sidebar'];
+  els = document.querySelectorAll('[tabindex], [role="button"], button, a, .ds-button');
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    if (!visible(el)) continue;
+    var name = ((el.getAttribute('aria-label') || '') + ' ' +
+      (el.getAttribute('title') || '')).trim();
+    var txt = (el.textContent || '').trim();
+    for (var k = 0; k < kw.length; k++) {
+      if (name === kw[k] || txt === kw[k]) { el.click(); return 'text:' + kw[k]; }
+    }
+  }
+  return 'notfound';
+})()
+`
+
+// newChatScript 点击 DeepSeek 自带的新对话按钮（⌘N）：
+// 展开侧栏时是带「开启新对话」文字的按钮，收起时是顶栏的方框铅笔
+// 图标按钮；都不命中时返回 notfound，Go 侧回退为导航到首页。
+const newChatScript = `
+(function () {
+  function visible(el) {
+    var r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  }
+  var kw = ['开启新对话', '新建对话', 'New chat', 'New Chat'];
+  var els = document.querySelectorAll('[tabindex], [role="button"], button, a, .ds-button');
+  for (var i = 0; i < els.length; i++) {
+    var el = els[i];
+    if (!visible(el)) continue;
+    var name = ((el.getAttribute('aria-label') || '') + ' ' +
+      (el.getAttribute('title') || '')).trim();
+    var txt = (el.textContent || '').trim();
+    for (var k = 0; k < kw.length; k++) {
+      if (name === kw[k] || txt === kw[k]) { el.click(); return 'text:' + kw[k]; }
+    }
+  }
+  var bs = document.querySelectorAll('.ds-button');
+  for (var i = 0; i < bs.length; i++) {
+    if (!visible(bs[i])) continue;
+    var p = bs[i].querySelector('svg path');
+    if (p && (p.getAttribute('d') || '').indexOf('M8 0.599609') === 0) {
+      bs[i].click();
+      return 'icon';
+    }
+  }
+  return 'notfound';
+})()
+`
+
+// isDeepseekHost 判断 URL 是否为 DeepSeek 站内地址（deepseek.com 或其子域），
+// 只认 host 精确后缀，拒绝 deepseek.com.evil.com 之类的伪装域名。
+func isDeepseekHost(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "deepseek.com" || strings.HasSuffix(host, ".deepseek.com")
+}
+
+// ---------------- 持久化：状态与设置 ----------------
+
+// sessionEntry 是一条最近会话记录。
+type sessionEntry struct {
+	URL   string `json:"url"`
+	Title string `json:"title"`
+}
+
+// settings 是设置窗口管理的偏好。
+type settings struct {
+	RestoreSession    bool    `json:"restoreSession"`    // 启动时恢复上次会话
+	FollowSystemTheme bool    `json:"followSystemTheme"` // 页面深浅色跟随系统
+	AlwaysOnTop       bool    `json:"alwaysOnTop"`       // 主窗口置顶
+	GlassStrength     float64 `json:"glassStrength"`     // 玻璃强度 0~100
+}
+
+// appState 是持久化的全部状态，存于 ~/Library/Application Support/DeepSeek。
+type appState struct {
+	URL      string         `json:"url"` // 上次所在的会话页
+	Recent   []sessionEntry `json:"recent"`
+	Settings settings       `json:"settings"`
+}
+
+var (
+	stateMu sync.Mutex
+	state   = appState{Settings: settings{RestoreSession: true, FollowSystemTheme: true, GlassStrength: 50}}
+)
+
+// stateFile 返回状态文件路径（应用自己的用户数据目录）。
+func stateFile() string {
+	dir, err := mygo.App.Path(mygo.PathUserData)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "app-state.json")
+}
+
+// loadState 读回持久化状态；旧版 last-session.json 的 url 一并迁移。
+func loadState() {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	if p := stateFile(); p != "" {
+		if b, err := os.ReadFile(p); err == nil {
+			_ = json.Unmarshal(b, &state)
+		}
+	}
+	if !isSessionURL(state.URL) {
+		// 迁移旧版状态文件。
+		if dir, err := mygo.App.Path(mygo.PathUserData); err == nil {
+			if b, err := os.ReadFile(filepath.Join(dir, "last-session.json")); err == nil {
+				var old map[string]string
+				if json.Unmarshal(b, &old) == nil {
+					state.URL = strings.TrimSpace(old["url"])
+				}
+			}
+		}
+	}
+	if !isSessionURL(state.URL) {
+		state.URL = ""
+	}
+}
+
+// saveState 写回持久化状态。
+func saveState() {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	p := stateFile()
+	if p == "" {
+		return
+	}
+	b, err := json.Marshal(state)
+	if err != nil {
+		return
+	}
+	if err := os.WriteFile(p, b, 0o600); err != nil {
+		log.Printf("保存状态失败: %v", err)
+	}
+}
+
+// isSessionURL 判断是否为 DeepSeek 的会话页地址。
+func isSessionURL(u string) bool {
+	return strings.HasPrefix(u, "https://chat.deepseek.com/a/")
+}
+
+// noteSession 把会话记入最近列表（去重置顶，截断到 maxRecent）。
+func noteSession(u, title string) {
+	if !isSessionURL(u) {
+		return
+	}
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	rest := state.Recent[:0]
+	for _, e := range state.Recent {
+		if e.URL != u {
+			rest = append(rest, e)
+		}
+	}
+	entry := sessionEntry{URL: u, Title: strings.TrimSpace(title)}
+	state.Recent = append([]sessionEntry{entry}, rest...)
+	if len(state.Recent) > maxRecent {
+		state.Recent = state.Recent[:maxRecent]
+	}
+	state.URL = u
+}
+
+// recentSnapshot 返回最近会话的副本（供 UI 遍历）。
+func recentSnapshot() []sessionEntry {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	out := make([]sessionEntry, len(state.Recent))
+	copy(out, state.Recent)
+	return out
+}
+
+// demoFlyoutOnStart 仅供 e2e 构建（automation_e2e.go）置位：启动后自动
+// 弹出托盘面板以便截图验证；正式构建恒为 false。
+var demoFlyoutOnStart bool
+
+// ---------------- 应用状态 ----------------
+
+// app 是窗口的状态。
+type app struct {
+	win        *mygo.Window
+	wv         *mygo.WebView
+	page       *mygo.Page
+	tray       *mygo.Tray
+	flyout     *mygo.Window // 托盘弹出层，打开时非 nil
+	settingsW  *mygo.Window // 设置窗口，打开时非 nil
+	title      string       // 当前对话标题（页面标题）
+	currentURL string       // 当前页面地址
+	loading    bool         // 页面尚未就绪时显示载入提示
+	quitting   bool         // 为 true 时放行窗口关闭（退出路径）
+}
+
+// ---------------- 窗口行为 ----------------
+
+// quit 退出应用：置 quitting 后走正常 Quit 流程。
+func (a *app) quit() {
+	a.quitting = true
+	mygo.App.Quit()
+}
+
+// toggleVisible 托盘/菜单「显示 DeepSeek」：有窗口则切换可见性，
+// 隐藏时呼出并聚焦。
+func (a *app) toggleVisible() {
+	if a.win == nil {
+		return
+	}
+	if a.win.IsVisible() {
+		a.hideToTray()
+	} else {
+		a.showWindow()
+	}
+}
+
+// hideToTray 隐藏窗口并摘掉 Dock 图标（accessory 模式），同时保持应用
+// 活跃：活跃的 accessory 应用仍在顶部菜单栏显示自己的菜单（无应用名
+// 一项），⌘N/⌘B 等菜单快捷键继续生效。窗口隐藏瞬间 AppKit 会先令应用
+// 失活，故稍后重新抢回活跃状态。
+func (a *app) hideToTray() {
+	if a.win == nil {
+		return
+	}
+	a.win.Hide()
+	mygo.App.Dock.Hide()
+	time.AfterFunc(150*time.Millisecond, func() {
+		if !a.quitting {
+			mygo.App.Focus()
+		}
+	})
+}
+
+// showWindow 恢复 Dock 图标（regular 模式，mygo 会顺带激活应用）、
+// 显示窗口并聚焦。
+func (a *app) showWindow() {
+	if a.win == nil {
+		return
+	}
+	mygo.App.Dock.Show()
+	if !a.win.IsVisible() {
+		a.win.Show()
+	}
+	mygo.App.Focus()
+}
+
+// newConversation 开始一个新对话（⌘N）：优先点击 DeepSeek 自带的新对话
+// 按钮（SPA 内切换，即时生效）；找不到按钮时退回导航到首页。
+// 窗口隐藏（驻留托盘）时先把窗口唤回。
+func (a *app) newConversation() {
+	if a.page == nil {
+		return
+	}
+	if a.win != nil && !a.win.IsVisible() {
+		a.showWindow()
+	}
+	res, err := a.page.Eval(newChatScript)
+	if err != nil {
+		log.Printf("新对话脚本失败: %v", err)
+	}
+	if s, ok := res.(string); !ok || s == "notfound" {
+		_ = a.page.LoadURL(deepseekURL)
+	}
+}
+
+// toggleSider 切换 DeepSeek 网页自带的侧边栏（⌘B）。
+func (a *app) toggleSider() {
+	if a.page == nil {
+		return
+	}
+	res, err := a.page.Eval(toggleSiderScript)
+	if err != nil {
+		log.Printf("切换侧栏失败: %v", err)
+		return
+	}
+	if s, ok := res.(string); ok && s == "notfound" {
+		log.Printf("切换侧栏: 未找到开关按钮")
+	}
+}
+
+// toggleAlwaysOnTop 切换主窗口置顶并持久化。
+func (a *app) toggleAlwaysOnTop() {
+	stateMu.Lock()
+	state.Settings.AlwaysOnTop = !state.Settings.AlwaysOnTop
+	on := state.Settings.AlwaysOnTop
+	stateMu.Unlock()
+	if a.win != nil {
+		a.win.SetAlwaysOnTop(on)
+	}
+	saveState()
+}
+
+// applyGlass 把玻璃强度同步到网页（设置窗口的滑动条实时调用）。
+func (a *app) applyGlass() {
+	if a.page == nil {
+		return
+	}
+	stateMu.Lock()
+	v := state.Settings.GlassStrength / 100
+	stateMu.Unlock()
+	script := fmt.Sprintf("window.__mygoGlassSetStrength && window.__mygoGlassSetStrength(%g)", v)
+	if _, err := a.page.Eval(script); err != nil {
+		log.Printf("设置玻璃强度失败: %v", err)
+	}
+}
+
+// openSession 在主窗口打开指定会话页（托盘弹出层点选最近会话）。
+func (a *app) openSession(u string) {
+	a.showWindow()
+	if a.page != nil {
+		_ = a.page.LoadURL(u)
+	}
+}
+
+// ---------------- 托盘弹出层（玻璃） ----------------
+
+// closeFlyout 关闭托盘弹出层（若有）。
+func (a *app) closeFlyout() {
+	if a.flyout != nil {
+		a.flyout.Close()
+	}
+}
+
+// toggleFlyout 托盘左键：弹出/收起玻璃弹出层（NSPopover，系统材质）。
+func (a *app) toggleFlyout() {
+	if a.flyout != nil {
+		a.closeFlyout()
+		return
+	}
+	a.flyout = mygo.NewFlyout(mygo.FlyoutOptions{
+		Tray:      a.tray,
+		Placement: mygo.PlacementBottom,
+		Gap:       4,
+		Width:     300,
+		Height:    360,
+		Focusable: true,
+		Shadow:    true,
+		Popover:   true,
+		Content:   ui.View(a.flyoutView),
+	})
+	a.flyout.OnClosed(func() { a.flyout = nil })
+}
+
+// flyoutView 构建托盘弹出层：最近会话 + 快捷入口。
+func (a *app) flyoutView(c *ui.Context) {
+	t := c.Theme()
+	c.Root().Background(ui.Transparent)
+	box := ui.Column(c).Fill()
+	// Popover 模式下系统已画材质（c.Vibrancy() 非空）；其他平台自绘背景。
+	if !c.Vibrancy() {
+		box.Background(t.Surface).Radius(10).Border(1, t.Border)
+	}
+	box.Padding(14).Gap(10).Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "DeepSeek").FontSize(15).Bold()
+			ui.Box(c).Grow(1)
+			ui.Text(c, "最近会话").FontSize(11).TextColor(t.TextMuted)
+		})
+		recent := recentSnapshot()
+		if len(recent) == 0 {
+			ui.Text(c, "暂无最近会话").FontSize(12).TextColor(t.TextMuted).Padding(6, 8)
+		}
+		for _, e := range recent {
+			e := e
+			label := strings.TrimSpace(e.Title)
+			if label == "" {
+				label = e.URL
+			}
+			row := ui.Row(c.Key(e.URL)).Padding(6, 8).Radius(6).AlignItems(ui.Center)
+			if row.Hovered() {
+				row.Background(t.SurfaceHover)
+			}
+			row.Children(func() {
+				ui.Text(c, label).FontSize(13).SingleLine().Grow(1)
+			})
+			if row.Clicked() {
+				a.closeFlyout()
+				a.openSession(e.URL)
+			}
+		}
+		ui.Box(c).Grow(1)
+		ui.Divider(c)
+		ui.Row(c).Gap(8).Children(func() {
+			ui.Button(c.Key("fly-new"), "新对话").Grow(1).OnClick(func() {
+				a.closeFlyout()
+				a.showWindow()
+				a.newConversation()
+			})
+			ui.Button(c.Key("fly-settings"), "设置").Grow(1).OnClick(func() {
+				a.closeFlyout()
+				a.openSettings()
+			})
+			ui.Button(c.Key("fly-quit"), "退出").OnClick(a.quit)
+		})
+	})
+}
+
+// ---------------- 设置窗口（材质） ----------------
+
+// openSettings 打开（或聚焦）设置窗口：VibrancySidebar 侧栏材质。
+func (a *app) openSettings() {
+	if a.settingsW != nil && !a.settingsW.IsDestroyed() {
+		a.settingsW.Show()
+		a.settingsW.Focus()
+		return
+	}
+	a.settingsW = mygo.NewWindow(mygo.WindowOptions{
+		Title:          "设置 — DeepSeek",
+		Width:          440,
+		Height:         420,
+		MinWidth:       380,
+		MinHeight:      320,
+		TitleBarStyle:  mygo.TitleBarHiddenInset,
+		TitleBarHeight: titleBarH,
+		Vibrancy:       mygo.VibrancySidebar,
+		StateKey:       "settings",
+		Content:        ui.View(a.settingsView),
+	})
+	a.settingsW.OnClose(func(*mygo.CloseEvent) { a.settingsW = nil })
+}
+
+// settingsView 构建设置界面：开关 + 关于。
+func (a *app) settingsView(c *ui.Context) {
+	t := c.Theme()
+	vibrant := c.Vibrancy()
+	if vibrant {
+		c.Root().Background(ui.Transparent)
+	}
+	col := ui.Column(c).Fill().AlignItems(ui.Stretch)
+	if !vibrant {
+		col.Background(t.Background)
+	}
+	col.Children(func() {
+		bar := c.TitleBar()
+		ui.Row(c).Height(titleBarH).Shrink(0).AlignItems(ui.Center).
+			Padding(0, 16, 0, bar.Left+16).DragWindow().Children(func() {
+			ui.Text(c, "设置").FontSize(15).Bold()
+		})
+		ui.Divider(c)
+		ui.Scroll(c).Grow(1).Children(func() {
+			ui.Column(c).Padding(20, 24).Gap(16).Children(func() {
+				a.settingRow(c, "restore", "启动时恢复上次会话",
+					"启动 DeepSeek 时回到上次所在的对话页。",
+					&state.Settings.RestoreSession, nil)
+				a.settingRow(c, "theme", "页面跟随系统主题",
+					"将网页的深浅色对齐系统外观；关闭后使用网页自己的主题。下次载入页面生效。",
+					&state.Settings.FollowSystemTheme, nil)
+				a.settingRow(c, "ontop", "窗口置顶",
+					"主窗口始终显示在其他窗口之上。",
+					&state.Settings.AlwaysOnTop, func(v bool) {
+						if a.win != nil {
+							a.win.SetAlwaysOnTop(v)
+						}
+					})
+				// 玻璃强度：0% 原版实心外观，100% 全玻璃。
+				ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
+					ui.Column(c).Gap(2).Grow(1).Children(func() {
+						ui.Text(c, "玻璃强度").FontSize(13)
+						ui.Text(c, "0% 为原版实心外观，100% 全玻璃；页面所有底色随强度连续变透明。").
+							FontSize(11).TextColor(t.TextMuted)
+					})
+					sl := ui.Slider(c.Key("glass"), &state.Settings.GlassStrength, 0, 100).
+						Width(160).Label("玻璃强度")
+					if sl.Changed() {
+						saveState()
+						a.applyGlass()
+					}
+				})
+				ui.Divider(c)
+				ui.Column(c).Gap(4).Children(func() {
+					ui.Text(c, "DeepSeek for macOS").FontSize(13).Bold()
+					ui.Textf(c, "版本 %s · MyGo v0.10.0", appVersion).FontSize(12).TextColor(t.TextMuted)
+					ui.Text(c, "非官方客户端：复用 DeepSeek 免费网页版，不接入自有模型或付费 API。").
+						FontSize(12).TextColor(t.TextMuted)
+				})
+			})
+		})
+	})
+}
+
+// settingRow 是一行设置：左侧标题+说明，右侧开关；changed 在开关变化时
+// 收到新值（nil 表示无需额外动作）。
+func (a *app) settingRow(c *ui.Context, key, title, desc string, bound *bool, changed func(bool)) {
+	ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
+		ui.Column(c).Gap(2).Grow(1).Children(func() {
+			ui.Text(c, title).FontSize(13)
+			ui.Text(c, desc).FontSize(11).TextColor(c.Theme().TextMuted)
+		})
+		sw := ui.Switch(c.Key(key), bound).Label(title)
+		if sw.Changed() {
+			saveState()
+			if changed != nil {
+				changed(*bound)
+			}
+		}
+	})
+}
+
+// ---------------- 视图 ----------------
+
+// view 构建主窗口界面：整个窗口是 DeepSeek 网页，浮在窗口玻璃上
+// （WindowOptions.Transparent + VibrancyGlass + WebViewOptions.Transparent，
+// 页面底色由 glassScript 打透明）。
+func (a *app) view(c *ui.Context) {
+	if c.Vibrancy() {
+		c.Root().Background(ui.Transparent)
+	}
+	ui.Box(c).Fill().Children(func() {
+		if a.wv != nil {
+			ui.WebView(c, a.wv).Fill()
+		}
+		// 冷启动时页面是透明的（玻璃需要），就绪前给一个载入提示，
+		// 免得窗口看起来是一块空玻璃。
+		if a.loading {
+			ui.Box(c).Absolute().Fill().Center().Children(func() {
+				ui.Text(c, "正在载入 DeepSeek…").FontSize(13).TextColor(c.Theme().TextMuted)
+			})
+		}
+	})
+}
+
+// ---------------- 菜单 ----------------
+
+// menu 构建应用菜单，快捷键都在这里注册。
+func (a *app) menu() *mygo.Menu {
+	file := []*mygo.MenuItem{
+		{Label: "新对话", Accelerator: "CmdOrCtrl+N", Click: func(*mygo.MenuItem, *mygo.Window) { a.newConversation() }},
+		mygo.Separator(),
+		{Label: "设置…", Accelerator: "CmdOrCtrl+,", Click: func(*mygo.MenuItem, *mygo.Window) { a.openSettings() }},
+		mygo.Separator(),
+		{Role: mygo.RoleClose},
+	}
+	view := []*mygo.MenuItem{
+		{Label: "切换边栏", Accelerator: "CmdOrCtrl+B", Click: func(*mygo.MenuItem, *mygo.Window) { a.toggleSider() }},
+		{Label: "窗口置顶", Accelerator: "CmdOrCtrl+T", Click: func(*mygo.MenuItem, *mygo.Window) { a.toggleAlwaysOnTop() }},
+		mygo.Separator(),
+		{Label: "重新载入", Accelerator: "CmdOrCtrl+R", Click: func(*mygo.MenuItem, *mygo.Window) {
+			if a.page != nil {
+				a.page.Reload()
+			}
+		}},
+		{Label: "强制重新载入", Accelerator: "CmdOrCtrl+Shift+R", Click: func(*mygo.MenuItem, *mygo.Window) {
+			if a.page != nil {
+				a.page.ReloadIgnoringCache()
+			}
+		}},
+		mygo.Separator(),
+		{Role: mygo.RoleResetZoom},
+		{Role: mygo.RoleZoomIn},
+		{Role: mygo.RoleZoomOut},
+		mygo.Separator(),
+		{Role: mygo.RoleToggleFullScreen},
+	}
+	history := []*mygo.MenuItem{
+		{Label: "后退", Accelerator: "CmdOrCtrl+[", Click: func(*mygo.MenuItem, *mygo.Window) {
+			if a.page != nil {
+				a.page.GoBack()
+			}
+		}},
+		{Label: "前进", Accelerator: "CmdOrCtrl+]", Click: func(*mygo.MenuItem, *mygo.Window) {
+			if a.page != nil {
+				a.page.GoForward()
+			}
+		}},
+	}
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{Role: mygo.RoleAppMenu},
+		{Label: "文件", Submenu: file},
+		{Role: mygo.RoleEditMenu},
+		{Label: "显示", Submenu: view},
+		{Label: "历史", Submenu: history},
+		{Role: mygo.RoleWindowMenu},
+	})
+}
+
+// ---------------- 主窗口 ----------------
+
+// startWindow 创建（或重建）主窗口与其 webview。窗口因未知路径被
+// 真正关闭时，OnWindowAllClosed 兜底重建，应用不退出。
+func (a *app) startWindow() {
+	if a.win != nil && !a.win.IsDestroyed() {
+		a.showWindow()
+		return
+	}
+	stateMu.Lock()
+	restore := state.Settings.RestoreSession
+	followTheme := state.Settings.FollowSystemTheme
+	alwaysOnTop := state.Settings.AlwaysOnTop
+	lastURL := state.URL
+	stateMu.Unlock()
+
+	a.win = mygo.NewWindow(mygo.WindowOptions{
+		Title:             appTitle,
+		Width:             1180,
+		Height:            760,
+		MinWidth:          720,
+		MinHeight:         480,
+		StateKey:          "main", // mygo 自动记忆窗口位置/尺寸/全屏状态
+		TitleBarStyle:     mygo.TitleBarHiddenInset,
+		TitleBarHeight:    titleBarH,
+		HideWindowButtons: true, // 连红绿灯一起隐藏：纯内容窗口
+		Transparent:       true,
+		Vibrancy:          mygo.VibrancyGlass,
+		AlwaysOnTop:       alwaysOnTop,
+		Content:           ui.View(a.view),
+	})
+	a.loading = true // 页面就绪前显示载入提示
+	// 兜底：15 秒后无论如何撤下载入提示，避免卡住。
+	time.AfterFunc(15*time.Second, func() {
+		if a.loading {
+			a.loading = false
+			if a.win != nil && !a.win.IsDestroyed() {
+				a.win.Invalidate()
+			}
+		}
+	})
+	// 启动恢复：上次在某个会话页时直接回到那里，否则进首页。
+	startURL := deepseekURL
+	if restore && lastURL != "" {
+		startURL = lastURL
+	}
+	// 组装注入脚本。拼接必须用 ";\n"：JS 不会在以 ( 开头的行前自动
+	// 加分号（ASI），`)()` 与 `(function` 相邻会被解析成函数调用，
+	// 整段脚本在运行时炸掉（实测报 "… is not a function"）。
+	stateMu.Lock()
+	glass0 := state.Settings.GlassStrength / 100
+	stateMu.Unlock()
+	initJS := fmt.Sprintf("window.__mygoGlassInit = %g", glass0)
+	parts := []string{initJS, glassScript}
+	if followTheme {
+		parts = append([]string{themeFixScript}, parts...)
+	}
+	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
+		parts = append(parts, glassDebugScript)
+	}
+	preload := strings.Join(parts, ";\n")
+	wv, err := a.win.NewWebView(mygo.WebViewOptions{
+		URL:             startURL,
+		Transparent:     true,
+		BackgroundColor: "transparent", // 页面绘制前的兜底底色也透明
+		Page: mygo.PageOptions{
+			UserAgent:     userAgent,
+			PreloadScript: preload,
+		},
+	})
+	if err != nil {
+		log.Printf("创建 webview 失败: %v", err)
+		return
+	}
+	a.wv = wv
+	a.page = wv.Page()
+	p := a.page
+
+	// 页面标题变化：同步到窗口标题栏与工具条左侧（对话标题）。
+	p.OnPageTitleUpdated(func(e *mygo.TitleEvent) {
+		title := strings.TrimSpace(e.Title)
+		if title != "" {
+			a.title = title
+			a.loading = false // 页面已就绪，撤下载入提示
+			a.win.SetTitle(title)
+			noteSession(a.currentURL, title)
+			a.win.Invalidate()
+		}
+	})
+
+	// 注入玻璃脚本：PreloadScript 之外再用 Eval 在页面主世界执行一遍
+	// （PreloadScript 路径实测未生效；Eval 直达 evaluateJavaScript）。
+	// 脚本幂等，重复注入安全。
+	injectGlass := func() {
+		if _, err := p.Eval(preload); err != nil {
+			log.Printf("注入玻璃脚本失败: %v", err)
+		}
+	}
+
+	// 导航完成：注入脚本 + 记住最后所在的会话页与最近会话，下次启动恢复。
+	p.OnDidNavigate(func(url string) {
+		a.currentURL = url
+		injectGlass()
+		if isSessionURL(url) {
+			noteSession(url, a.title)
+			saveState()
+		}
+	})
+	// 首屏兜底：延迟补发一次，覆盖 SPA 慢挂载；脚本幂等。
+	time.AfterFunc(3*time.Second, injectGlass)
+
+	// 调试探针：MYGO_DEBUG_GLASS 置位时把页面状态打到日志。
+	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
+		time.AfterFunc(20*time.Second, func() {
+			res, err := p.Eval(`JSON.stringify((() => { const btn = document.querySelector('button[aria-label*="侧边栏"], button[aria-label*="sidebar" i]'); if (btn) btn.click(); return JSON.stringify({toggled: !!btn}); })())`)
+			log.Printf("GLASS_S1: err=%v res=%v", err, res)
+		})
+		time.AfterFunc(23*time.Second, func() {
+			res, err := p.Eval(`JSON.stringify((() => { const find = () => { for (const el of document.querySelectorAll('body *')) { const t = (el.textContent || '').trim(); if (!t.startsWith('置顶')) continue; if (el.children.length > 3) continue; const cs = getComputedStyle(el); if (cs.backgroundColor !== 'rgba(0, 0, 0, 0)') return el; } return null; }; const el = find(); if (!el) return JSON.stringify({found: false}); const r = el.getBoundingClientRect(); el.style.setProperty('background-color', 'rgba(255, 0, 0, 0.5)', 'important'); window.__mygoRedEl = el; return JSON.stringify({found: true, rect: [Math.round(r.width), Math.round(r.height)], cls: el.className}); })())`)
+			log.Printf("GLASS_S2: err=%v res=%v", err, res)
+		})
+		time.AfterFunc(26*time.Second, func() {
+			res, err := p.Eval(`JSON.stringify((() => { const el = window.__mygoRedEl; if (!el) return 'no el'; const before = el.style.backgroundColor || '-'; const f0 = (window.__mygoGlassStats || {}).faded; window.__mygoGlassSetStrength(0.387); const after = el.style.backgroundColor || '-'; const f1 = (window.__mygoGlassStats || {}).faded; const r = el.getBoundingClientRect(); return JSON.stringify({before, after, fBefore: f0, fAfter: f1, rect: [Math.round(r.width), Math.round(r.height)]}); })())`)
+			log.Printf("GLASS_S3: err=%v res=%v", err, res)
+		})
+	}
+
+	// 页面请求新窗口时：DeepSeek 的链接在当前窗口打开，
+	// 其余交给系统浏览器；一律不在应用内另开窗口。
+	// 站内判断按 host 精确匹配（deepseek.com 及其子域），
+	// 防止 deepseek.com.evil.com 之类伪装链接在应用内加载。
+	p.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
+		if req.URL != "" && isDeepseekHost(req.URL) {
+			_ = p.LoadURL(req.URL)
+		} else if req.URL != "" {
+			go func() {
+				if err := mygo.Shell.OpenExternal(req.URL); err != nil {
+					log.Printf("打开外部链接失败: %v", err)
+				}
+			}()
+		}
+		return nil
+	})
+
+	// 关闭窗口不退出：⌘W / 红绿灯关闭只是隐藏窗口，应用驻留
+	// Dock 与菜单栏托盘；退出走 ⌘Q 或托盘菜单。
+	a.win.OnClose(func(e *mygo.CloseEvent) {
+		if a.quitting {
+			return
+		}
+		e.PreventDefault()
+		a.hideToTray()
+	})
+
+	a.win.Invalidate()
+}
+
+// ---------------- 托盘 ----------------
+
+// setupTray 创建菜单栏托盘：左键弹出玻璃弹出层，右键弹出菜单。
+func (a *app) setupTray() {
+	tray, err := mygo.NewTray(mygo.TrayOptions{
+		ID:             "main",
+		Icon:           trayIconPNG,
+		IconIsTemplate: true,
+		ToolTip:        "DeepSeek",
+	})
+	if err != nil {
+		log.Printf("创建托盘失败: %v", err)
+		return
+	}
+	a.tray = tray
+	menu := mygo.NewMenu([]*mygo.MenuItem{
+		{Label: "显示 DeepSeek", Click: func(*mygo.MenuItem, *mygo.Window) { a.toggleVisible() }},
+		{Label: "新对话", Click: func(*mygo.MenuItem, *mygo.Window) {
+			a.showWindow()
+			a.newConversation()
+		}},
+		{Label: "设置…", Click: func(*mygo.MenuItem, *mygo.Window) { a.openSettings() }},
+		mygo.Separator(),
+		{Label: "退出 DeepSeek", Click: func(*mygo.MenuItem, *mygo.Window) { a.quit() }},
+	})
+	tray.OnClick(a.toggleFlyout)
+	tray.OnRightClick(func() {
+		if a.flyout != nil {
+			a.closeFlyout()
+		}
+		// 只为本次弹出设置菜单，保持左键继续弹出 flyout。
+		tray.SetMenu(menu)
+		defer tray.SetMenu(nil)
+		tray.PopUpMenu()
+	})
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
+
+	// e2e 钩子：自动弹出托盘面板供截图验证（仅 e2e 构建且环境变量置位）。
+	if demoFlyoutOnStart {
+		time.AfterFunc(3*time.Second, func() {
+			if !a.quitting {
+				a.toggleFlyout()
+			}
+		})
+	}
+}
+
+func main() {
+	a := &app{}
+	loadState()
+	mygo.App.SetMenu(a.menu())
+	mygo.App.WhenReady(func() {
+		a.startWindow()
+		a.setupTray()
+
+		// 点击 Dock 图标时：若无可见窗口则重新显示（隐藏驻留后回来）。
+		mygo.App.OnActivate(func(hasVisibleWindows bool) {
+			if !hasVisibleWindows && a.win != nil {
+				a.showWindow()
+			}
+		})
+
+		// 兜底：窗口被意外真正关闭时（未知路径），重建窗口而不是
+		// 退出应用——mygo 默认最后一个窗口关闭即退出。
+		mygo.App.OnWindowAllClosed(func() {
+			if a.quitting {
+				return
+			}
+			log.Printf("全部窗口已关闭，重建主窗口")
+			time.AfterFunc(500*time.Millisecond, func() {
+				if a.quitting {
+					return
+				}
+				a.startWindow()
+			})
+		})
+	})
+	if err := mygo.App.Run(); err != nil {
+		log.Fatal(err)
+	}
+}
