@@ -728,7 +728,7 @@ const glassScript = `(function () {
         processOne(q[i]);
       } catch (e) {}
     }
-    if (overflow) setTimeout(processQueue, 120);
+    if (overflow) setTimeout(processQueue, 60);
     clearWriting();
     rebuildPseudo();
     // 增量刷新后磨砂底必须跟着更新：启动时全扫发生在骨架屏上，SPA 长出
@@ -751,7 +751,10 @@ const glassScript = `(function () {
       }
     }
     clearTimeout(queueT);
-    queueT = setTimeout(processQueue, 200);
+    // 逐帧即时处理：观察器回调本来就是合批的（每帧至多一次），直接跑
+    // 队列即可，新元素当帧就带上玻璃——去掉人为延迟后启动"切换感"归零。
+    // 大批量（首屏渲染）走预算切片，余量 60ms 后续跑，不卡输入。
+    processQueue();
   }).observe(document.documentElement, {
     childList: true, subtree: true,
     attributes: true, attributeFilter: ['class', 'style']
@@ -1674,7 +1677,7 @@ func (a *app) startWindow() {
 	// 尽早注入玻璃脚本：页面首帧前就带上保存的玻璃状态，避免启动后
 	// 先看到原版、几秒后才"跳"到保存值。脚本幂等（__mygoGlassOn 守卫），
 	// 重复注入无副作用；页面尚无 JS 上下文时 Eval 报错，静默重试即可。
-	for _, ms := range []int{200, 600, 1200, 2500, 4000} {
+	for _, ms := range []int{50, 150, 400, 1000, 2500, 5000} {
 		ms := ms
 		time.AfterFunc(time.Duration(ms)*time.Millisecond, func() {
 			if _, err := p.Eval(preload); err != nil && ms >= 2500 {
@@ -1693,7 +1696,7 @@ func (a *app) startWindow() {
 			res, err := p.Eval(`JSON.stringify((() => { const v = document.getElementById('__mygo-veil'); return {faded: (window.__mygoGlassStats||{}).faded, veilOp: v ? v.style.opacity : '', veilCol: v ? v.style.backgroundColor : '', strength: window.__mygoGlassInit}; })())`)
 			log.Printf("GLASS_STARTUP: err=%v res=%v", err, res)
 		})
-		time.AfterFunc(1300*time.Millisecond, func() {
+		time.AfterFunc(700*time.Millisecond, func() {
 			res, err := p.Eval(`JSON.stringify({on: !!window.__mygoGlassOn, ready: document.readyState, strength: window.__mygoGlassInit})`)
 			log.Printf("GLASS_EARLY: err=%v res=%v", err, res)
 		})
