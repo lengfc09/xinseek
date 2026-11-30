@@ -1270,6 +1270,13 @@ func (a *app) startWindow() {
 		}
 	})
 	// 启动恢复：上次在某个会话页时直接回到那里，否则进首页。
+	if runtime.GOOS == "windows" && !webview2Present() {
+		log.Printf("未检测到 WebView2 Runtime（EdgeWebView 目录不存在）")
+		a.loading = false
+		a.loadErr = "未检测到 WebView2 运行时。\n\n删除 Edge 的清理工具常把 WebView2 运行时\n一并移除，依赖它的应用都会白屏。\n\n请安装 WebView2 Runtime（任选其一）：\n1. 命令行执行：winget install Microsoft.EdgeWebView2Runtime\n2. 微软官网下载：\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\n装好后重开本窗口。"
+		a.win.Invalidate()
+		return
+	}
 	startURL := deepseekURL
 	if restore && lastURL != "" {
 		startURL = lastURL
@@ -1505,8 +1512,9 @@ func (a *app) setupTray() {
 	}
 }
 
-// initFileLog 把日志同时写到可执行文件旁的 deepseek-debug.log：Windows
-// 发行版没有控制台，出问题时靠这个文件诊断。
+// initFileLog 把日志写到可执行文件旁的 deepseek-debug.log。文件写手必须
+// 排在 stderr 前面：Windows GUI 进程没有控制台，os.Stderr 的写入会失败，
+// 而 io.MultiWriter 遇到第一个错误就停止——stderr 在前时文件永远是空的。
 func initFileLog() {
 	exe, err := os.Executable()
 	if err != nil {
@@ -1517,8 +1525,22 @@ func initFileLog() {
 	if err != nil {
 		return
 	}
-	log.SetOutput(io.MultiWriter(os.Stderr, lf))
+	log.SetOutput(io.MultiWriter(lf, os.Stderr))
 	log.Printf("---- 启动 %s %s %s ----", appTitle, appVersion, runtime.GOOS)
+}
+
+// webview2Present 检测 WebView2 运行时是否还在：删除 Edge 的清理工具
+// 常把它一并移除，依赖它的应用会整体白屏。
+func webview2Present() bool {
+	for _, dir := range []string{
+		`C:\Program Files (x86)\Microsoft\EdgeWebView\Application`,
+		`C:\Program Files\Microsoft\EdgeWebView\Application`,
+	} {
+		if _, err := os.Stat(dir); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 func main() {
