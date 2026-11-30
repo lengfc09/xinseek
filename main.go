@@ -80,6 +80,27 @@ const glassScript = `(function () {
     var p = m[1].split(',').map(function (s) { return parseFloat(s); });
     return [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
   }
+  // parseHex 解析 #rgb / #rgba / #rrggbb / #rrggbbaa（渐变色标常用）。
+  function parseHex(h) {
+    h = h.slice(1);
+    if (h.length === 3 || h.length === 4) {
+      h = h.replace(/./g, function (c) { return c + c; });
+    }
+    if (h.length !== 6 && h.length !== 8) return null;
+    var a = h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1;
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16), a];
+  }
+  // fadeImage 把渐变背景图里的每个色值乘以 k，得到连续渐变的背景图；
+  // 含 url(图片) 的无法按色渐变，返回 null（调用方清掉，同原行为）。
+  function fadeImage(img, k) {
+    if (!img || img === 'none') return null;
+    if (img.indexOf('url(') !== -1) return null;
+    return img.replace(/rgba?\([^)]+\)|#[0-9a-fA-F]{3,8}\b/g, function (m) {
+      var c = m.charAt(0) === '#' ? parseHex(m) : parseRGBA(m);
+      if (!c) return m;
+      return 'rgba(' + c[0] + ',' + c[1] + ',' + c[2] + ',' + (c[3] * k).toFixed(3) + ')';
+    });
+  }
   function touch(el) {
     if (!el.__mygoTouched) {
       el.__mygoTouched = true;
@@ -110,10 +131,15 @@ const glassScript = `(function () {
     return map[key].i;
   }
   function rebuildPseudo() {
-    // 遮罩条宿主的伪元素底一并清零（data-mygo-pc 标记）。
+    // 遮罩条宿主的伪元素底一并清零（data-mygo-pc 标记）；伪元素背景图
+    // （渐变）整层按（1-强度）透明度渐变（data-mygo-pi 标记）。
     var rules = ['[data-mygo-pc]::before, [data-mygo-pc]::after {' +
       ' background-color: transparent !important; }'];
     var k = 1 - strength;
+    if (k < 1) {
+      rules.push('[data-mygo-pi]::before, [data-mygo-pi]::after {' +
+        ' opacity: ' + k.toFixed(3) + ' !important; }');
+    }
     for (var key in pseudoB) {
       var e = pseudoB[key], c = e.c;
       rules.push('[data-mygo-pb="' + e.i + '"]::before { background-color: rgba(' +
@@ -137,9 +163,26 @@ const glassScript = `(function () {
   // 强度>0 时直接清零：它们的实底按比例渐变后仍是一条硬边深色带。
   function fade(el, r) {
     var k = 1 - strength;
+    // 页面自己的行内样式（React inline style）会被我们的 setProperty 覆盖，
+    // 必须缓存并在每轮恢复后再读真实底色——直接 removeProperty 会把行内
+    // 原值永久抹掉，导致这些元素任何强度都透明（只有 0 恢复）。优先级
+    // important 是我们写的标记；页面重写行内样式时不带 important，借此
+    // 刷新缓存（主题切换后行内背景保持新鲜）。
+    var ours = el.style.getPropertyPriority('background-color') === 'important';
+    var inlineNow = el.style.getPropertyValue('background-color');
+    var imgOurs = el.style.getPropertyPriority('background-image') === 'important';
+    var imgNow = el.style.getPropertyValue('background-image');
     touch(el);
-    el.style.removeProperty('background-color');
-    el.style.removeProperty('background-image');
+    if (!ours && inlineNow) el.__mygoBgInline = inlineNow;
+    if (!imgOurs && imgNow) el.__mygoImgInline = imgNow;
+    if (ours) {
+      if (el.__mygoBgInline) el.style.setProperty('background-color', el.__mygoBgInline);
+      else el.style.removeProperty('background-color');
+    }
+    if (imgOurs) {
+      if (el.__mygoImgInline) el.style.setProperty('background-image', el.__mygoImgInline);
+      else el.style.removeProperty('background-image');
+    }
     var cs = getComputedStyle(el);
     var rgba = parseRGBA(cs.backgroundColor);
     if (rgba) {
@@ -156,7 +199,13 @@ const glassScript = `(function () {
     } else if (k <= 0.001) {
       el.style.setProperty('background-color', 'transparent', 'important');
     }
-    if (cs.backgroundImage && cs.backgroundImage !== 'none') {
+    // 背景图（渐变）按色值乘 k 连续渐变；图片（url）清掉。
+    var imgBase = imgOurs && el.__mygoImgInline ? el.__mygoImgInline : cs.backgroundImage;
+    var fadedImg = fadeImage(imgBase, k);
+    if (fadedImg) {
+      el.style.setProperty('background-image', fadedImg, 'important');
+      stats.faded++;
+    } else if (imgBase && imgBase !== 'none') {
       el.style.setProperty('background-image', 'none', 'important');
     }
   }
@@ -185,9 +234,13 @@ const glassScript = `(function () {
         var pb = getComputedStyle(el, '::before');
         var pbPainted = pb.content && pb.content !== 'none' && pb.backgroundColor &&
           pb.backgroundColor !== 'rgba(0, 0, 0, 0)';
+        var pbImg = pb.content && pb.content !== 'none' && pb.backgroundImage &&
+          pb.backgroundImage !== 'none';
         var pa = getComputedStyle(el, '::after');
         var paPainted = pa.content && pa.content !== 'none' && pa.backgroundColor &&
           pa.backgroundColor !== 'rgba(0, 0, 0, 0)';
+        var paImg = pa.content && pa.content !== 'none' && pa.backgroundImage &&
+          pa.backgroundImage !== 'none';
         if (isChrome) {
           if (pbPainted || paPainted) el.setAttribute('data-mygo-pc', '');
         } else {
@@ -200,6 +253,8 @@ const glassScript = `(function () {
             if (ia >= 0) el.setAttribute('data-mygo-pa', ia);
           }
         }
+        // 伪元素背景图（渐变）：整层按强度透明度渐变。
+        if (pbImg || paImg) el.setAttribute('data-mygo-pi', '');
         var painted =
           (cs.backgroundColor && cs.backgroundColor !== 'rgba(0, 0, 0, 0)') ||
           (cs.backgroundImage && cs.backgroundImage !== 'none');
@@ -1100,12 +1155,12 @@ func (a *app) startWindow() {
 	// 调试探针：MYGO_DEBUG_GLASS 置位时把页面状态打到日志。
 	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
 		time.AfterFunc(20*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.5); const out = []; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width < 300 || r.height < 18) continue; const cs = getComputedStyle(el); const m = /rgba?\(([^)]+)\)/.exec(cs.backgroundColor || ''); const p = m ? m[1].split(',').map(Number) : []; const a = p.length > 3 ? p[3] : 1; const b = getComputedStyle(el, '::before'); const af = getComputedStyle(el, '::after'); const pb = b.backgroundColor !== 'rgba(0, 0, 0, 0)' || b.backgroundImage !== 'none' || af.backgroundColor !== 'rgba(0, 0, 0, 0)' || af.backgroundImage !== 'none'; const bd = cs.backdropFilter && cs.backdropFilter !== 'none'; if (a > 0.25 || pb || bd) { out.push({tag: el.tagName + '.' + String(el.className).slice(0, 20), text: (el.textContent || '').trim().slice(0, 10), a: +a.toFixed(2), pos: cs.position, bd: cs.backdropFilter.slice(0, 16), pbB: b.backgroundColor.slice(0, 20) + '/' + (b.backgroundImage !== 'none' ? 'img' : '-'), pbA: af.backgroundColor.slice(0, 20), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height)}); if (out.length >= 14) break; } } return JSON.stringify(out); })())`)
-			log.Printf("GLASS_BANDS: err=%v res=%v", err, res)
+			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.5); const items = []; for (const el of document.querySelectorAll('body *')) { const cs = getComputedStyle(el); if (cs.backgroundImage && cs.backgroundImage.indexOf('gradient') !== -1) { items.push({t: el.tagName + '.' + String(el.className).slice(0, 14), img: cs.backgroundImage.slice(0, 70)}); if (items.length >= 5) break; } } return JSON.stringify({grads: items.length, piTagged: document.querySelectorAll('[data-mygo-pi]').length, items}); })())`)
+			log.Printf("GLASS_GRAD50: err=%v res=%v", err, res)
 		})
 		time.AfterFunc(23*time.Second, func() {
-			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.85); const out = []; for (const el of document.querySelectorAll('body *')) { const r = el.getBoundingClientRect(); if (r.width < 300 || r.height < 18) continue; const cs = getComputedStyle(el); const m = /rgba?\(([^)]+)\)/.exec(cs.backgroundColor || ''); const p = m ? m[1].split(',').map(Number) : []; const a = p.length > 3 ? p[3] : 1; const pb = getComputedStyle(el, '::before'); const pm = /rgba?\(([^)]+)\)/.exec(pb.backgroundColor || ''); const pba = pm ? +((pm[1].split(',').map(Number))[3] ?? 1).toFixed(3) : 0; if (a > 0.02 || pba > 0.02) { out.push({tag: el.tagName + '.' + String(el.className).slice(0, 16), text: (el.textContent || '').trim().slice(0, 8), a: +a.toFixed(3), pbA: pba}); if (out.length >= 10) break; } } return JSON.stringify(out); })())`)
-			log.Printf("GLASS_K85: err=%v res=%v", err, res)
+			res, err := p.Eval(`JSON.stringify((() => { window.__mygoGlassSetStrength(0.85); const items = []; for (const el of document.querySelectorAll('body *')) { const cs = getComputedStyle(el); if (cs.backgroundImage && cs.backgroundImage.indexOf('gradient') !== -1) { items.push({t: el.tagName + '.' + String(el.className).slice(0, 14), img: cs.backgroundImage.slice(0, 70)}); if (items.length >= 5) break; } } return JSON.stringify({grads: items.length, items}); })())`)
+			log.Printf("GLASS_GRAD85: err=%v res=%v", err, res)
 		})
 	}
 
