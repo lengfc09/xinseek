@@ -21,10 +21,12 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -44,9 +46,22 @@ const (
 	maxRecent   = 8  // 最近会话条数上限
 )
 
-// userAgent 采用 macOS Safari 的标识，使 DeepSeek 网页版按桌面浏览器的方式工作。
-const userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
-	"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+// userAgent 在 macOS 用 Safari 标识，使 DeepSeek 网页版按桌面浏览器的方式
+// 工作；Windows 的 WebView2 是 Chromium 内核，冒充 Safari 有渲染风险，
+// 用 Chrome 桌面标识。
+const (
+	userAgentMac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
+		"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
+	userAgentWin = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+		"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+func pageUserAgent() string {
+	if runtime.GOOS == "windows" {
+		return userAgentWin
+	}
+	return userAgentMac
+}
 
 // themeFixScript 在页面脚本前把 DeepSeek 的主题偏好（localStorage 的
 // __appKit_<id>_themePreference）强制为 system，使页面跟随系统深浅色。
@@ -378,8 +393,13 @@ const glassScript = `(function () {
             Math.round(stats.rsum / w) + ',' + Math.round(stats.gsum / w) +
             ',' + Math.round(stats.bsum / w) + ')';
         }
+        // Windows 的窗体后方可能没有任何系统材质（WebView2 底色透明、
+        // DWM 背板缺位时露出纯白 GDI 底），磨砂底必须在任意强度 > 0 时
+        // 都作为不透明地板兜住画面，否则深色主题白字打白底 = 全白屏。
         document.__mygoGlassVeil.style.opacity =
-          strength <= 0 ? '0' : (0.9 * (1 - strength)).toFixed(3);
+          strength <= 0 ? '0' :
+          (window.__mygoPlatform === 'windows' ? '1' :
+           (0.9 * (1 - strength)).toFixed(3));
       }
       compactState();
       markDrag();
@@ -1240,7 +1260,7 @@ func (a *app) startWindow() {
 	stateMu.Lock()
 	glass0 := state.Settings.GlassStrength / 100
 	stateMu.Unlock()
-	initJS := fmt.Sprintf("window.__mygoGlassInit = %g", glass0)
+	initJS := fmt.Sprintf("window.__mygoGlassInit = %g; window.__mygoPlatform = %q", glass0, runtime.GOOS)
 	parts := []string{initJS, glassScript}
 	if followTheme {
 		parts = append([]string{themeFixScript}, parts...)
@@ -1254,7 +1274,7 @@ func (a *app) startWindow() {
 		Transparent:     true,
 		BackgroundColor: "transparent", // 页面绘制前的兜底底色也透明
 		Page: mygo.PageOptions{
-			UserAgent:     userAgent,
+			UserAgent:     pageUserAgent(),
 			PreloadScript: preload,
 		},
 	})
@@ -1296,6 +1316,22 @@ func (a *app) startWindow() {
 			saveState()
 		}
 	})
+	// 诊断探针：4s/10s 记录页面状态并把 webview 截图存到 exe 旁，
+	// Windows 白屏问题靠日志 + 截图定位（正常运行开销可忽略）。
+	probe := func(tag string) {
+		res, err := p.Eval(`JSON.stringify({ready: document.readyState, url: location.href, title: document.title, bodyLen: document.body ? document.body.innerHTML.length : -1, text: document.body ? document.body.innerText.slice(0, 60) : '', strength: window.__mygoGlassInit, plat: window.__mygoPlatform, veil: !!document.getElementById('__mygo-veil')})`)
+		log.Printf("PROBE[%s]: err=%v res=%v", tag, err, res)
+		if png, err2 := a.wv.CapturePage(); err2 == nil && len(png) > 0 {
+			if exe, e := os.Executable(); e == nil {
+				_ = os.WriteFile(filepath.Join(filepath.Dir(exe),
+					"deepseek-screen-"+tag+".png"), png, 0o644)
+			}
+		} else {
+			log.Printf("PROBE[%s] 截图失败: %v", tag, err2)
+		}
+	}
+	time.AfterFunc(4*time.Second, func() { probe("4s") })
+	time.AfterFunc(10*time.Second, func() { probe("10s") })
 	// SPA 会话切换是 pushState，不触发 OnDidNavigate；侧边栏链接才是
 	// 「最近会话」的权威来源。每 3 秒读一次地址与侧边栏会话链接：
 	// 地址变化时记入最近列表，侧边栏新会话并入列表尾部。
@@ -1437,7 +1473,24 @@ func (a *app) setupTray() {
 	}
 }
 
+// initFileLog 把日志同时写到可执行文件旁的 deepseek-debug.log：Windows
+// 发行版没有控制台，出问题时靠这个文件诊断。
+func initFileLog() {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	lf, err := os.OpenFile(filepath.Join(filepath.Dir(exe), "deepseek-debug.log"),
+		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	log.SetOutput(io.MultiWriter(os.Stderr, lf))
+	log.Printf("---- 启动 %s %s %s ----", appTitle, appVersion, runtime.GOOS)
+}
+
 func main() {
+	initFileLog()
 	a := &app{}
 	loadState()
 	mygo.App.SetMenu(a.menu())
