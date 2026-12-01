@@ -233,7 +233,9 @@ const glassScript = `(function () {
   // 同类只做一次 ::before/::after 读取（3 次 computed 读 → 1 次）。全量/周期
   // 校正用 fresh=true 重读并刷新缓存，主题切换的颜色变化由它们兜住。
   var pseudoCache = {};
+  var prof = window.__mygoProf = {q: 0, done: 0, ms: 0, batches: 0, pq: 0, err: ''};
   function processBatch(els, fresh) {
+    var __t0 = Date.now();
     var k = 1 - strength;
     var overlaySeen = [];
     // ---- A 段：纯写（撤回 / 撤标记）----
@@ -329,11 +331,11 @@ const glassScript = `(function () {
         if (pbPainted || paPainted) plan.tags.push(['data-mygo-pc', '']);
       } else {
         if (pbPainted) {
-          var ib = pseudoId(pseudoB, pb.backgroundColor);
+          var ib = pseudoId(pseudoB, pbColor);
           if (ib >= 0) plan.tags.push(['data-mygo-pb', String(ib)]);
         }
         if (paPainted) {
-          var ia = pseudoId(pseudoA, pa.backgroundColor);
+          var ia = pseudoId(pseudoA, paColor);
           if (ia >= 0) plan.tags.push(['data-mygo-pa', String(ia)]);
         }
       }
@@ -415,6 +417,9 @@ const glassScript = `(function () {
         el.style.setProperty('background-image', 'none', 'important');
       }
     }
+    prof.done += els.length;
+    prof.batches++;
+    prof.ms += Date.now() - __t0;
     return plans.length;
   }
   function sweep() {
@@ -728,7 +733,9 @@ const glassScript = `(function () {
   // CPU（实测采样全是整页 layout）。现在：全量只在启动/主题切换/拖滑条
   // 跨 0 时发生，日常只有增量。
   var dirtyQueue = [];
+  window.__mygoQ = function () { return dirtyQueue.length; };
   function queueDirty(el) {
+    if (el && !el.__mygoDirty) prof.q++;
     if (!el || el.nodeType !== 1 || el.__mygoDirty) return;
     el.__mygoDirty = true;
     dirtyQueue.push(el);
@@ -762,6 +769,7 @@ const glassScript = `(function () {
     }
   }
   function processQueue() {
+    prof.pq++;
     if (strength <= 0) {
       for (var q = 0; q < dirtyQueue.length; q++) {
         dirtyQueue[q].__mygoDirty = false;
@@ -785,6 +793,7 @@ const glassScript = `(function () {
     try {
       processBatch(batch, false);
     } catch (e) {
+      prof.err = String(e);
       if (!stats.err) stats.err = String(e);
     }
     if (overflow && dirtyQueue.length) setTimeout(processQueue, 60);
@@ -798,6 +807,7 @@ const glassScript = `(function () {
   }
   var queueT = 0;
   new MutationObserver(function (muts) {
+   try {
     for (var i = 0; i < muts.length; i++) {
       var m = muts[i];
       if (m.type === 'childList') {
@@ -815,6 +825,7 @@ const glassScript = `(function () {
     // 队列即可，新元素当帧就带上玻璃——去掉人为延迟后启动"切换感"归零。
     // 大批量（首屏渲染）走预算切片，余量 60ms 后续跑，不卡输入。
     processQueue();
+   } catch (e) { prof.err = String(e); }
   }).observe(document.documentElement, {
     childList: true, subtree: true,
     // 只看 class 与节点增删，不看 style：虚拟列表滚动时每帧给可见行改
@@ -1795,6 +1806,14 @@ func (a *app) startWindow() {
 				step = "40"
 			}
 			_, _ = p.Eval(fmt.Sprintf(`(function(){ var n = 0; window.__mygoScrollTest = setInterval(function(){ var sc = window.__mygoScrollEl || document.querySelector('.ds-virtual-list'); if (sc) sc.scrollTop += %s; if (++n > 750) clearInterval(window.__mygoScrollTest); }, 16); })()`, step))
+		})
+		time.AfterFunc(23*time.Second, func() {
+			s, _ := p.Eval(`JSON.stringify({p: window.__mygoProf, qlen: window.__mygoQ ? window.__mygoQ() : -1, st: (window.__mygoScrollEl||{}).scrollTop || 0})`)
+			fmt.Println("GLASS_PROF_A:", s)
+		})
+		time.AfterFunc(25*time.Second, func() {
+			s, _ := p.Eval(`JSON.stringify({p: window.__mygoProf, qlen: window.__mygoQ ? window.__mygoQ() : -1, st: (window.__mygoScrollEl||{}).scrollTop || 0})`)
+			fmt.Println("GLASS_PROF_B:", s)
 		})
 		time.AfterFunc(18*time.Second, func() {
 			_, _ = p.Eval(`(function(){ const sc = document.querySelector('.ds-virtual-list') || document.scrollingElement; sc.scrollTop = 400; window.scrollTo(0, 400); })()`)
