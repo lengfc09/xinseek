@@ -229,7 +229,11 @@ const glassScript = `(function () {
   // 重排），C 段只写（渐变值、伪元素标记、统计）。旧实现逐元素「写读交
   // 替」，每个元素都强制一次整页重排——滚动时虚拟列表不停挂载新行，重排
   // 风暴就是滚动时 CPU 飙到 50% 的来源。
-  function processBatch(els) {
+  // pseudoCache：伪元素底按「标签+类名」缓存——滚动挂载的聊天行多为同一批类，
+  // 同类只做一次 ::before/::after 读取（3 次 computed 读 → 1 次）。全量/周期
+  // 校正用 fresh=true 重读并刷新缓存，主题切换的颜色变化由它们兜住。
+  var pseudoCache = {};
+  function processBatch(els, fresh) {
     var k = 1 - strength;
     var overlaySeen = [];
     // ---- A 段：纯写（撤回 / 撤标记）----
@@ -299,16 +303,27 @@ const glassScript = `(function () {
       var isChrome = inOverlay ||
         (r.height <= 64 && r.width >= 0.45 * window.innerWidth) ||
         cs.position === 'sticky';
-      var pb = getComputedStyle(el, '::before');
-      var pbPainted = pb.content && pb.content !== 'none' && pb.backgroundColor &&
-        pb.backgroundColor !== 'rgba(0, 0, 0, 0)';
-      var pbImg = pb.content && pb.content !== 'none' && pb.backgroundImage &&
-        pb.backgroundImage !== 'none';
-      var pa = getComputedStyle(el, '::after');
-      var paPainted = pa.content && pa.content !== 'none' && pa.backgroundColor &&
-        pa.backgroundColor !== 'rgba(0, 0, 0, 0)';
-      var paImg = pa.content && pa.content !== 'none' && pa.backgroundImage &&
-        pa.backgroundImage !== 'none';
+      var pkey = el.tagName + '.' + (el.getAttribute('class') || '');
+      var pcache = fresh ? null : pseudoCache[pkey];
+      var pbColor = '', paColor = '', pbImg = false, paImg = false;
+      if (pcache) {
+        pbColor = pcache.b; paColor = pcache.a;
+        pbImg = pcache.bi; paImg = pcache.ai;
+      } else {
+        var pb = getComputedStyle(el, '::before');
+        if (pb.content && pb.content !== 'none' && pb.backgroundColor &&
+          pb.backgroundColor !== 'rgba(0, 0, 0, 0)') pbColor = pb.backgroundColor;
+        pbImg = !!(pb.content && pb.content !== 'none' && pb.backgroundImage &&
+          pb.backgroundImage !== 'none');
+        var pa = getComputedStyle(el, '::after');
+        if (pa.content && pa.content !== 'none' && pa.backgroundColor &&
+          pa.backgroundColor !== 'rgba(0, 0, 0, 0)') paColor = pa.backgroundColor;
+        paImg = !!(pa.content && pa.content !== 'none' && pa.backgroundImage &&
+          pa.backgroundImage !== 'none');
+        pseudoCache[pkey] = {b: pbColor, a: paColor, bi: pbImg, ai: paImg};
+      }
+      var pbPainted = !!pbColor;
+      var paPainted = !!paColor;
       var plan = {el: el, tags: [], overlay: overlay, isChrome: isChrome};
       if (isChrome) {
         if (pbPainted || paPainted) plan.tags.push(['data-mygo-pc', '']);
@@ -346,7 +361,7 @@ const glassScript = `(function () {
       // 伪元素里的「真表面」（如气泡遮罩）也计入磨砂底取色，并入本元素的
       // 统计贡献——增量维护需要按元素整体撤销/重加。
       for (var pi = 0; pi < 2; pi++) {
-        var pc = parseRGBA(pi ? pa.backgroundColor : pb.backgroundColor);
+        var pc = parseRGBA(pi ? paColor : pbColor);
         if (pc && pc[3] >= 0.8) {
           var pArea = r.width * r.height;
           if (!plan.stat) plan.stat = [0, 0, 0, 0];
@@ -418,7 +433,7 @@ const glassScript = `(function () {
     stats.bsum = 0;
     for (var si = 0; si < touched.length; si++) touched[si].__mygoStatW = 0;
     pseudoStyle.textContent = ''; // 撤掉规则，读到伪元素的主题真实色
-    processBatch(document.querySelectorAll('html, body, body *'));
+    processBatch(document.querySelectorAll('html, body, body *'), true);
     clearWriting();
     rebuildPseudo();
   }
@@ -435,7 +450,7 @@ const glassScript = `(function () {
       var batch = [];
       for (var n = 0; i < els.length && n < 400; n++, i++) batch.push(els[i]);
       try {
-        processBatch(batch);
+        processBatch(batch, true);
       } catch (e) {
         if (!stats.err) stats.err = String(e);
       }
@@ -768,7 +783,7 @@ const glassScript = `(function () {
       }
     }
     try {
-      processBatch(batch);
+      processBatch(batch, false);
     } catch (e) {
       if (!stats.err) stats.err = String(e);
     }
@@ -802,7 +817,11 @@ const glassScript = `(function () {
     processQueue();
   }).observe(document.documentElement, {
     childList: true, subtree: true,
-    attributes: true, attributeFilter: ['class', 'style']
+    // 只看 class 与节点增删，不看 style：虚拟列表滚动时每帧给可见行改
+    // transform（style 变更），旧版据此每帧入队几百元素重处理，滚动 CPU
+    // 70%+ 且与滚动速度无关（实测裸页 16% vs 玻璃 72%）。行内样式的真实
+    // 变化由周期校正与主题切换 burst 兜底。
+    attributes: true, attributeFilter: ['class']
   });
   // 兜底：每 90 秒分批校正一次（覆盖漏网变化）；日常零全扫、零卡顿尖峰。
   setInterval(periodicPass, 90000);
@@ -1524,7 +1543,17 @@ func (a *app) startWindow() {
 		Content:           ui.View(a.view),
 	}
 	if glassMode == "full" {
-		wopts.Vibrancy = mygo.VibrancyGlass
+		// macOS 26+ 的 Liquid Glass（NSGlassEffectView）在「整窗 + 透明网页 +
+		// 持续滚动」组合下是 WindowServer 大户（实测滚动时 ~34% CPU），而低
+		// 强度下它又被磨砂层大面积盖住、效果看不见。macOS 默认用经典磨砂材质
+		// （popover，即 Windows 版 Acrylic 的同款观感、静态窗后模糊，便宜）；
+		// MYGO_VIBRANCY=glass 可切回 Liquid Glass。Windows 的 glass 即 Acrylic，
+		// 保持不变。
+		if runtime.GOOS == "darwin" && os.Getenv("MYGO_VIBRANCY") != "glass" {
+			wopts.Vibrancy = mygo.VibrancyPopover
+		} else {
+			wopts.Vibrancy = mygo.VibrancyGlass
+		}
 	}
 	a.win = mygo.NewWindow(wopts)
 	a.loading = true // 页面就绪前显示载入提示
@@ -1583,11 +1612,16 @@ func (a *app) startWindow() {
 	glass0 := state.Settings.GlassStrength / 100
 	stateMu.Unlock()
 	initJS := fmt.Sprintf("window.__mygoGlassInit = %g; window.__mygoPlatform = %q", glass0, runtime.GOOS)
-	parts := []string{initJS, glassScript}
+	parts := []string{initJS}
+	if os.Getenv("MYGO_NO_GLASS") == "" {
+		parts = append(parts, glassScript)
+	}
 	if followTheme {
 		parts = append([]string{themeFixScript}, parts...)
 	}
-	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
+	// 标题扫描器（每 2 秒全页 getComputedStyle）很重，只在专门开关下附加；
+	// MYGO_DEBUG_GLASS 只加轻量探针，避免仪器本身就是负载。
+	if os.Getenv("MYGO_DEBUG_GLASS_TITLE") != "" {
 		parts = append(parts, glassDebugScript)
 	}
 	preload := strings.Join(parts, ";\n")
@@ -1733,6 +1767,10 @@ func (a *app) startWindow() {
 
 	// 调试探针：MYGO_DEBUG_GLASS 置位时把页面状态打到日志。
 	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
+		time.AfterFunc(6*time.Second, func() {
+			s, _ := p.Eval(`(function(){ var els = document.querySelectorAll('*'); var bd = 0, samples = [], filt = 0, anim = 0; for (var i = 0; i < els.length; i++) { var cs = getComputedStyle(els[i]); var b = cs.backdropFilter || cs.webkitBackdropFilter || ''; if (b && b !== 'none') { bd++; if (samples.length < 8) samples.push(els[i].tagName + '.' + String(els[i].className).slice(0, 24) + '@' + Math.round(els[i].getBoundingClientRect().width) + 'x' + Math.round(els[i].getBoundingClientRect().height) + ':' + b); } if (cs.filter && cs.filter !== 'none') filt++; } try { anim = document.getAnimations().length; } catch(e) {} return JSON.stringify({backdrop: bd, samples: samples, filter: filt, anims: anim, total: els.length}); })()`)
+			fmt.Println("GLASS_BD:", s)
+		})
 		time.AfterFunc(3500*time.Millisecond, func() {
 			s, _ := p.Eval(`(function(){ try { window.__mygoPeriodicPass(); return "pp-ok"; } catch(e) { return "pp-err:" + e; } })()`)
 			fmt.Println("GLASS_PP:", s)
@@ -1750,8 +1788,13 @@ func (a *app) startWindow() {
 			log.Printf("GLASS_EARLY: err=%v res=%v", err, res)
 		})
 		time.AfterFunc(19*time.Second, func() {
-			// 滚动压测：持续快滚 12 秒（模拟浏览长对话），供外部采样 CPU。
-			_, _ = p.Eval(`(function(){ var n = 0; window.__mygoScrollTest = setInterval(function(){ var sc = window.__mygoScrollEl || document.querySelector('.ds-virtual-list'); if (sc) sc.scrollTop += 40; if (++n > 750) clearInterval(window.__mygoScrollTest); }, 16); })()`)
+			// 滚动压测：持续滚动 12 秒，供外部采样 CPU。步长 MYGO_SCROLL_STEP
+			// （默认 40px/16ms≈2500px/s 的极限甩动；10≈625px/s 接近真人快滚）。
+			step := os.Getenv("MYGO_SCROLL_STEP")
+			if step == "" {
+				step = "40"
+			}
+			_, _ = p.Eval(fmt.Sprintf(`(function(){ var n = 0; window.__mygoScrollTest = setInterval(function(){ var sc = window.__mygoScrollEl || document.querySelector('.ds-virtual-list'); if (sc) sc.scrollTop += %s; if (++n > 750) clearInterval(window.__mygoScrollTest); }, 16); })()`, step))
 		})
 		time.AfterFunc(18*time.Second, func() {
 			_, _ = p.Eval(`(function(){ const sc = document.querySelector('.ds-virtual-list') || document.scrollingElement; sc.scrollTop = 400; window.scrollTo(0, 400); })()`)
