@@ -4,13 +4,17 @@
 //   - 原生 UI 窗口（mygo.WindowOptions.Content: ui.View），由 Metal 绘制；
 //   - 窗口内容区是一个 WebView（Window.NewWebView，系统 WKWebView），
 //     加载并复用 DeepSeek 免费网页版，不接入自有模型或付费 API；
-//   - 主窗口整块 Liquid Glass：Transparent + VibrancyGlass，网页底色由
-//     注入 CSS 打透明，DeepSeek 内容浮在整块玻璃上；无自绘标题栏、
-//     无红绿灯（HideWindowButtons），纯内容窗口；拖拽走页面顶栏
+//   - 主窗口整块玻璃：Transparent + Vibrancy（macOS 默认经典磨砂材质，
+//     MYGO_VIBRANCY=glass 切回 Liquid Glass），网页底色由注入 CSS 打透明，
+//     DeepSeek 内容浮在整块玻璃上；无自绘标题栏、无红绿灯
+//     （HideWindowButtons），纯内容窗口；拖拽走页面顶栏
 //     （--app-region: drag，区内按钮保持可点击）；
 //   - 托盘左键弹出玻璃弹出层（NewFlyout + NSPopover）：最近会话与快捷入口；
-//     右键弹出菜单；
-//   - 设置窗口（VibrancySidebar 材质）：启动恢复、页面跟随系统主题、窗口置顶；
+//     双击开关主界面；右键弹出菜单；
+//   - 设置窗口（VibrancySidebar 材质）：启动恢复、页面跟随系统主题、窗口置顶、
+//     全局快捷键（录制式录入，默认空=不启用，触发显示/隐藏主窗口）；
+//   - 本仓库只维护 macOS 版；Windows 版由
+//     https://github.com/lengfc09/xinseek-win 单独维护；
 //   - 快捷键（应用菜单注册）：⌘N 新对话、⌘B 切换网页侧栏、⌘W 关闭窗口、
 //     ⌘R 重新载入、⌘[ / ⌘] 前进后退、⌘, 设置、⌘T 置顶。⌘N/⌘B 通过注入 JS
 //     驱动 DeepSeek 自己的按钮（选择器经真实登录态页面探测确认：按图标
@@ -21,11 +25,9 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -47,22 +49,11 @@ const (
 	maxRecent   = 8  // 最近会话条数上限
 )
 
-// userAgent 在 macOS 用 Safari 标识，使 DeepSeek 网页版按桌面浏览器的方式
-// 工作；Windows 的 WebView2 是 Chromium 内核，冒充 Safari 有渲染风险，
-// 用 Chrome 桌面标识。
-const (
-	userAgentMac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
-		"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
-	userAgentWin = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-		"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+// userAgent 用 Safari 标识，使 DeepSeek 网页版按桌面浏览器的方式工作。
+const userAgentMac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) " +
+	"AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15"
 
-func pageUserAgent() string {
-	if runtime.GOOS == "windows" {
-		return userAgentWin
-	}
-	return userAgentMac
-}
+func pageUserAgent() string { return userAgentMac }
 
 // themeFixScript 在页面脚本前把 DeepSeek 的主题偏好（localStorage 的
 // __appKit_<id>_themePreference）强制为 system，使页面跟随系统深浅色。
@@ -963,6 +954,7 @@ type settings struct {
 	FollowSystemTheme bool    `json:"followSystemTheme"` // 页面深浅色跟随系统
 	AlwaysOnTop       bool    `json:"alwaysOnTop"`       // 主窗口置顶
 	GlassStrength     float64 `json:"glassStrength"`     // 玻璃强度 0~100
+	GlobalHotkey      string  `json:"globalHotkey"`      // 全局快捷键（accelerator 语法，空=不启用）
 }
 
 // appState 是持久化的全部状态，存于 ~/Library/Application Support/DeepSeek。
@@ -1121,6 +1113,8 @@ type app struct {
 	currentURL string       // 当前页面地址
 	loading    bool         // 页面尚未就绪时显示载入提示
 	loadErr    string       // 页面未能显示时的诊断信息（原生层呈现）
+	hotkeyErr  string       // 全局快捷键注册失败的说明（设置界面显示）
+	hotkeyRec  bool         // 快捷键录制框是否处于录制中
 	quitting   bool         // 为 true 时放行窗口关闭（退出路径）
 }
 
@@ -1143,6 +1137,15 @@ func (a *app) toggleVisible() {
 	} else {
 		a.showWindow()
 	}
+}
+
+// onTrayDouble 托盘双击：关掉弹出层后开关主界面（打开/关闭）。
+func (a *app) onTrayDouble() {
+	if a.flyout != nil {
+		a.closeFlyout()
+	}
+	a.toggleVisible()
+	log.Printf("TRAY_DBL: visible=%v", a.win.IsVisible())
 }
 
 // hideToTray 隐藏窗口并摘掉 Dock 图标（accessory 模式），同时保持应用
@@ -1326,6 +1329,129 @@ func (a *app) flyoutView(c *ui.Context) {
 	})
 }
 
+// applyGlobalHotkey 按设置注册全局快捷键（先清掉旧的再注册新的）。空值
+// = 不启用；无效组合键或被系统其他程序占用时返回 error 供设置界面显示。
+// 触发时显示/隐藏主窗口。accelerator 语法如 "Ctrl+Alt+D"、"CmdOrCtrl+Shift+Space"。
+func (a *app) applyGlobalHotkey() error {
+	mygo.GlobalShortcut.UnregisterAll()
+	stateMu.Lock()
+	acc := strings.TrimSpace(state.Settings.GlobalHotkey)
+	stateMu.Unlock()
+	if acc == "" {
+		log.Printf("全局快捷键: 未设置（空）")
+		return nil
+	}
+	if err := mygo.GlobalShortcut.Register(acc, func() {
+		log.Printf("全局快捷键触发: %q", acc)
+		mygo.RunOnMain(a.toggleVisible)
+	}); err != nil {
+		return err
+	}
+	log.Printf("全局快捷键已注册: %q", acc)
+	return nil
+}
+
+// keyAccelNames 把 ui.Key 映射为 accelerator 包接受的主键名（单字符或
+// 命名键）。逐一列全，不依赖按键常量的数值连续性。
+var keyAccelNames = map[ui.Key]string{
+	ui.KeyA: "A", ui.KeyB: "B", ui.KeyC: "C", ui.KeyD: "D", ui.KeyE: "E",
+	ui.KeyF: "F", ui.KeyG: "G", ui.KeyH: "H", ui.KeyI: "I", ui.KeyJ: "J",
+	ui.KeyK: "K", ui.KeyL: "L", ui.KeyM: "M", ui.KeyN: "N", ui.KeyO: "O",
+	ui.KeyP: "P", ui.KeyQ: "Q", ui.KeyR: "R", ui.KeyS: "S", ui.KeyT: "T",
+	ui.KeyU: "U", ui.KeyV: "V", ui.KeyW: "W", ui.KeyX: "X", ui.KeyY: "Y",
+	ui.KeyZ: "Z",
+	ui.Key0: "0", ui.Key1: "1", ui.Key2: "2", ui.Key3: "3", ui.Key4: "4",
+	ui.Key5: "5", ui.Key6: "6", ui.Key7: "7", ui.Key8: "8", ui.Key9: "9",
+	ui.KeyF1: "F1", ui.KeyF2: "F2", ui.KeyF3: "F3", ui.KeyF4: "F4",
+	ui.KeyF5: "F5", ui.KeyF6: "F6", ui.KeyF7: "F7", ui.KeyF8: "F8",
+	ui.KeyF9: "F9", ui.KeyF10: "F10", ui.KeyF11: "F11", ui.KeyF12: "F12",
+	ui.KeyEnter: "Enter", ui.KeySpace: "Space", ui.KeyTab: "Tab",
+	ui.KeyBackspace: "Backspace", ui.KeyDelete: "Delete", ui.KeyInsert: "Insert",
+	ui.KeyHome: "Home", ui.KeyEnd: "End", ui.KeyPageUp: "PageUp",
+	ui.KeyPageDown: "PageDown", ui.KeyLeft: "Left", ui.KeyRight: "Right",
+	ui.KeyUp: "Up", ui.KeyDown: "Down",
+	ui.KeyMinus: "-", ui.KeyEqual: "=", ui.KeyComma: ",", ui.KeyPeriod: ".",
+	ui.KeySlash: "/", ui.KeySemicolon: ";", ui.KeyQuote: "'",
+	ui.KeyBracketLeft: "[", ui.KeyBracketRight: "]", ui.KeyBackslash: "\\",
+	ui.KeyBackquote: "`",
+}
+
+// hotkeyAccel 把修饰键+主键翻译成 accelerator 字符串（规范序
+// Super、Ctrl、Alt、Shift，如 "Ctrl+Alt+D"）。ok=false 表示这个组合不能
+// 用作全局快捷键：无修饰键的普通键会被全局"抢"成独占按键，必须带至少
+// 一个修饰键（F1–F12 例外，本来就是功能键）。
+func hotkeyAccel(mods ui.Modifiers, k ui.Key) (string, bool) {
+	name := keyAccelNames[k]
+	if name == "" {
+		return "", false
+	}
+	var parts []string
+	if mods&ui.Super != 0 {
+		parts = append(parts, "Super")
+	}
+	if mods&ui.Ctrl != 0 {
+		parts = append(parts, "Ctrl")
+	}
+	if mods&ui.Alt != 0 {
+		parts = append(parts, "Alt")
+	}
+	if mods&ui.Shift != 0 {
+		parts = append(parts, "Shift")
+	}
+	isF := len(name) == 2 && name[0] == 'F' && name[1] >= '1' && name[1] <= '9' ||
+		name == "F10" || name == "F11" || name == "F12"
+	if len(parts) == 0 && !isF {
+		return "", false
+	}
+	return strings.Join(append(parts, name), "+"), true
+}
+
+// recordHotkey 是快捷键录制框的按键处理（HandleInput）：录制中吞掉所有
+// 按键，把组合键录入并注册。Esc 取消，Backspace/Delete 清除。
+func (a *app) recordHotkey(ev ui.InputEvent) bool {
+	if !a.hotkeyRec || ev.Kind != ui.InputKeyDown || ev.Repeat {
+		return a.hotkeyRec
+	}
+	k := ev.Key
+	if k == ui.KeyUnknown {
+		// 修饰键单独按下、CapsLock、媒体键等：静默等真正的主键。
+		return true
+	}
+	if ev.Mods == 0 && k == ui.KeyEscape {
+		a.hotkeyRec = false
+		return true
+	}
+	if ev.Mods == 0 && (k == ui.KeyBackspace || k == ui.KeyDelete) {
+		stateMu.Lock()
+		state.Settings.GlobalHotkey = ""
+		stateMu.Unlock()
+		saveState()
+		a.hotkeyErr = ""
+		if err := a.applyGlobalHotkey(); err != nil {
+			a.hotkeyErr = err.Error()
+		}
+		a.hotkeyRec = false
+		return true
+	}
+	acc, ok := hotkeyAccel(ev.Mods, k)
+	if !ok {
+		// 留在录制态等下一个组合。
+		a.hotkeyErr = "请带 Ctrl/Alt/Shift/⌘ 一起按（F1–F12 可单独用）"
+		return true
+	}
+	stateMu.Lock()
+	state.Settings.GlobalHotkey = acc
+	stateMu.Unlock()
+	saveState()
+	a.hotkeyErr = ""
+	if err := a.applyGlobalHotkey(); err != nil {
+		a.hotkeyErr = err.Error()
+		log.Printf("全局快捷键注册失败: %v", err)
+	}
+	a.hotkeyRec = false
+	return true
+}
+
 // ---------------- 设置窗口（材质） ----------------
 
 // openSettings 打开（或聚焦）设置窗口：VibrancySidebar 侧栏材质。
@@ -1397,6 +1523,59 @@ func (a *app) settingsView(c *ui.Context) {
 						a.applyGlass()
 					}
 				})
+
+				// 全局快捷键（录制式）：点方框进入录制，按下组合键即录入并注册；
+				// Esc 取消，Backspace/Delete 清除。留空不启用。录制只由点击
+				// 武装一次（Focused 是持续状态，用它武装会每帧复位、永远"还在
+				// 听"）；录入成功后方框回显组合键并亮 ✓，明确告知已生效。
+				ui.Row(c).Gap(16).AlignItems(ui.Center).Children(func() {
+					stateMu.Lock()
+					cur := strings.TrimSpace(state.Settings.GlobalHotkey)
+					stateMu.Unlock()
+					ui.Column(c).Gap(2).Grow(1).Children(func() {
+						ui.Text(c, "全局快捷键").FontSize(13)
+						switch {
+						case a.hotkeyErr != "":
+							ui.Text(c, "⚠ "+a.hotkeyErr).FontSize(11).TextColor(t.Danger).Wrap()
+						case a.hotkeyRec:
+							ui.Text(c, "按下要使用的组合键…（Esc 取消，Backspace 清除）").
+								FontSize(11).TextColor(t.TextMuted).Wrap()
+						case cur != "":
+							ui.Text(c, "✓ 已生效："+cur+"。点方框可重新录制。").
+								FontSize(11).TextColor(t.TextMuted).Wrap()
+						default:
+							ui.Text(c, "任意界面按下即显示/隐藏主窗口。点右侧方框后按下组合键即录制。").
+								FontSize(11).TextColor(t.TextMuted).Wrap()
+						}
+					})
+					label, labelCol := cur, t.Text
+					borderCol := t.Border
+					switch {
+					case a.hotkeyRec:
+						label, labelCol = "按下组合键…", t.TextMuted
+						borderCol = t.Accent
+					case label == "":
+						label, labelCol = "未设置", t.TextMuted
+					}
+					rec := ui.Row(c.Key("hotkey")).Width(180).Height(28).Shrink(0).
+						AlignItems(ui.Center).Padding(0, 10).Radius(6).Gap(6).
+						Background(t.Surface).Border(1, borderCol).
+						Focusable().Cursor(ui.CursorPointer).Label("全局快捷键")
+					rec.Children(func() {
+						ui.Text(c, label).FontSize(12).TextColor(labelCol).SingleLine()
+						if !a.hotkeyRec && cur != "" && a.hotkeyErr == "" {
+							ui.Text(c, "✓").FontSize(12).TextColor(t.Accent).Bold()
+						}
+					})
+					rec.HandleInput(a.recordHotkey)
+					if rec.Clicked() {
+						a.hotkeyRec = true // 点击边沿才进入录制
+						a.hotkeyErr = ""
+					}
+					if rec.FocusLeft() {
+						a.hotkeyRec = false
+					}
+				})
 				ui.Divider(c)
 				ui.Column(c).Gap(4).Children(func() {
 					ui.Text(c, "DeepSeek for macOS").FontSize(13).Bold()
@@ -1447,8 +1626,7 @@ func (a *app) view(c *ui.Context) {
 				ui.Text(c, "正在载入 DeepSeek…").FontSize(13).TextColor(c.Theme().TextMuted)
 			})
 		}
-		// 页面没能显示时，直接把诊断信息画在窗口上：Windows 端 WebView
-		// 渲染失败时窗口只剩透明，必须由原生层出面说明发生了什么。
+		// 页面没能显示时，直接把诊断信息画在窗口上（原生层呈现）。
 		if a.loadErr != "" {
 			ui.Box(c).Absolute().Fill().Center().Children(func() {
 				ui.Column(c).Gap(10).Padding(32).Children(func() {
@@ -1530,15 +1708,7 @@ func (a *app) startWindow() {
 	lastURL := state.URL
 	stateMu.Unlock()
 
-	// 窗口玻璃模式：默认整窗玻璃（Transparent + VibrancyGlass）。
-	// Windows 上与 WebView2 的组合有兼容性风险（两台删过 Edge 的机器
-	// 引擎起不来，归因未定），留 DEEPSEEK_GLASS_WINDOW=safe 后手：普通
-	// 不透明窗口 + 标准 WebView，排查/应急时用。
-	glassMode := "full"
-	if runtime.GOOS == "windows" && os.Getenv("DEEPSEEK_GLASS_WINDOW") == "safe" {
-		glassMode = "safe"
-	}
-	log.Printf("窗口玻璃模式: %s", glassMode)
+	log.Printf("窗口玻璃模式: full")
 	wopts := mygo.WindowOptions{
 		Title:             appTitle,
 		Width:             1180,
@@ -1549,27 +1719,22 @@ func (a *app) startWindow() {
 		TitleBarStyle:     mygo.TitleBarHiddenInset,
 		TitleBarHeight:    titleBarH,
 		HideWindowButtons: true, // 连红绿灯一起隐藏：纯内容窗口
-		Transparent:       glassMode != "safe",
+		Transparent:       true,
 		AlwaysOnTop:       alwaysOnTop,
 		Content:           ui.View(a.view),
 	}
-	if glassMode == "full" {
-		// macOS 26+ 的 Liquid Glass（NSGlassEffectView）在「整窗 + 透明网页 +
-		// 持续滚动」组合下是 WindowServer 大户（实测滚动时 ~34% CPU），而低
-		// 强度下它又被磨砂层大面积盖住、效果看不见。macOS 默认用经典磨砂材质
-		// （popover，即 Windows 版 Acrylic 的同款观感、静态窗后模糊，便宜）；
-		// MYGO_VIBRANCY=glass 可切回 Liquid Glass。Windows 的 glass 即 Acrylic，
-		// 保持不变。
-		if runtime.GOOS == "darwin" && os.Getenv("MYGO_VIBRANCY") != "glass" {
-			wopts.Vibrancy = mygo.VibrancyPopover
-		} else {
-			wopts.Vibrancy = mygo.VibrancyGlass
-		}
+	// 玻璃材质：默认 macOS Liquid Glass（NSGlassEffectView，观感最通透）。
+	// 它在整窗透明网页下 WindowServer 开销偏高，留 MYGO_VIBRANCY=popover
+	// 切经典磨砂（静态窗后模糊，省资源）。
+	if os.Getenv("MYGO_VIBRANCY") == "popover" {
+		wopts.Vibrancy = mygo.VibrancyPopover
+	} else {
+		wopts.Vibrancy = mygo.VibrancyGlass
 	}
 	a.win = mygo.NewWindow(wopts)
 	a.loading = true // 页面就绪前显示载入提示
 	// 兜底：15 秒后无论如何撤下载入提示；页面仍未就绪时亮出诊断信息。
-	// Eval 可能永远不返回（WebView2 引擎未就绪），限时等待，绝不把
+	// Eval 可能永远不返回，限时等待，绝不把
 	// 诊断面板卡死在这里。
 	time.AfterFunc(15*time.Second, func() {
 		if a.loading {
@@ -1591,27 +1756,13 @@ func (a *app) startWindow() {
 					state = "webview 引擎未就绪：页面操作 3 秒无响应"
 				}
 			}
-			a.loadErr = "页面在 15 秒内未就绪。\n诊断：" + state + "\n\n若提示引擎未就绪，常见原因：\n1. WebView2 运行时被破坏：重装\n   winget install Microsoft.EdgeWebView2Runtime\n2. exe 所在目录无写权限：把程序放到桌面再试\n\n或把 exe 旁的 deepseek-debug.log 发回反馈。"
+			a.loadErr = "页面在 15 秒内未就绪。\n诊断：" + state + "\n\n请检查网络后重开窗口重试；\n若反复出现，把上面的诊断信息发回反馈。"
 			if a.win != nil && !a.win.IsDestroyed() {
 				a.win.Invalidate()
 			}
 		}
 	})
-	if runtime.GOOS == "windows" {
-		// 12 秒后看 msedgewebview2.exe 起没起：进程不在 = 运行时没拉起来。
-		time.AfterFunc(12*time.Second, func() {
-			out, err := exec.Command("tasklist", "/FI", "IMAGENAME eq msedgewebview2.exe").CombinedOutput()
-			log.Printf("msedgewebview2 进程检测: err=%v out=%s", err, strings.TrimSpace(string(out)))
-		})
-	}
 	// 启动恢复：上次在某个会话页时直接回到那里，否则进首页。
-	if runtime.GOOS == "windows" && !webview2Present() {
-		log.Printf("未检测到 WebView2 Runtime（EdgeWebView 目录不存在）")
-		a.loading = false
-		a.loadErr = "未检测到 WebView2 运行时。\n\n删除 Edge 的清理工具常把 WebView2 运行时\n一并移除，依赖它的应用都会白屏。\n\n请安装 WebView2 Runtime（任选其一）：\n1. 命令行执行：winget install Microsoft.EdgeWebView2Runtime\n2. 微软官网下载：\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\n装好后重开本窗口。"
-		a.win.Invalidate()
-		return
-	}
 	startURL := deepseekURL
 	if restore && lastURL != "" {
 		startURL = lastURL
@@ -1638,22 +1789,18 @@ func (a *app) startWindow() {
 	preload := strings.Join(parts, ";\n")
 	wvo := mygo.WebViewOptions{
 		URL:         startURL,
-		Transparent: glassMode != "safe",
+		Transparent: true,
 		Page: mygo.PageOptions{
 			UserAgent:     pageUserAgent(),
 			PreloadScript: preload,
 		},
 	}
-	if glassMode == "safe" {
-		wvo.BackgroundColor = "white" // 保守模式：不透明底色
-	} else {
-		wvo.BackgroundColor = "transparent" // 页面绘制前的兜底底色也透明
-	}
+	wvo.BackgroundColor = "transparent" // 页面绘制前的兜底底色也透明
 	wv, err := a.win.NewWebView(wvo)
 	if err != nil {
 		log.Printf("创建 webview 失败: %v", err)
 		a.loading = false
-		a.loadErr = fmt.Sprintf("WebView 创建失败：%v\n\n常见原因：系统缺少 WebView2 运行时\n（精简版 Win11 常见）。请安装 WebView2 Runtime：\nhttps://developer.microsoft.com/microsoft-edge/webview2/\n\n或把 exe 旁的 deepseek-debug.log 发回反馈。", err)
+		a.loadErr = fmt.Sprintf("WebView 创建失败：%v\n\n请重开窗口重试；若反复出现，\n把这行错误信息发回反馈。", err)
 		a.win.Invalidate()
 		return
 	}
@@ -1696,28 +1843,10 @@ func (a *app) startWindow() {
 		log.Printf("页面加载失败: %v", e)
 		if a.title == "" {
 			a.loading = false
-			a.loadErr = fmt.Sprintf("页面加载失败：%v\n\n请检查网络后重开窗口重试；\n或把 exe 旁的 deepseek-debug.log 发回反馈。", e)
+			a.loadErr = fmt.Sprintf("页面加载失败：%v\n\n请检查网络后重开窗口重试；\n若反复出现，把这行错误信息发回反馈。", e)
 			a.win.Invalidate()
 		}
 	})
-	// 诊断探针（仅 Windows）：4s/10s 记录页面状态并把 webview 截图存到
-	// exe 旁，白屏问题靠日志 + 截图定位（正常运行开销可忽略）。
-	if runtime.GOOS == "windows" {
-		probe := func(tag string) {
-			res, err := p.Eval(`JSON.stringify({ready: document.readyState, url: location.href, title: document.title, bodyLen: document.body ? document.body.innerHTML.length : -1, text: document.body ? document.body.innerText.slice(0, 60) : '', strength: window.__mygoGlassInit, plat: window.__mygoPlatform, veil: !!document.getElementById('__mygo-veil')})`)
-			log.Printf("PROBE[%s]: err=%v res=%v", tag, err, res)
-			if png, err2 := a.wv.CapturePage(); err2 == nil && len(png) > 0 {
-				if exe, e := os.Executable(); e == nil {
-					_ = os.WriteFile(filepath.Join(filepath.Dir(exe),
-						"deepseek-screen-"+tag+".png"), png, 0o644)
-				}
-			} else {
-				log.Printf("PROBE[%s] 截图失败: %v", tag, err2)
-			}
-		}
-		time.AfterFunc(4*time.Second, func() { probe("4s") })
-		time.AfterFunc(10*time.Second, func() { probe("10s") })
-	}
 	// SPA 会话切换是 pushState，不触发 OnDidNavigate；侧边栏链接才是
 	// 「最近会话」的权威来源。每 3 秒读一次地址与侧边栏会话链接：
 	// 地址变化时记入最近列表，侧边栏新会话并入列表尾部。
@@ -1866,7 +1995,8 @@ func (a *app) startWindow() {
 
 // ---------------- 托盘 ----------------
 
-// setupTray 创建菜单栏托盘：左键弹出玻璃弹出层，右键弹出菜单。
+// setupTray 创建菜单栏托盘：左键弹出玻璃弹出层，双击开关主界面，右键弹出菜单。
+// onTrayDouble 是双击动作：关掉弹出层后切换主界面显隐。
 func (a *app) setupTray() {
 	tray, err := mygo.NewTray(mygo.TrayOptions{
 		ID:             "main",
@@ -1889,7 +2019,22 @@ func (a *app) setupTray() {
 		mygo.Separator(),
 		{Label: "退出 DeepSeek", Click: func(*mygo.MenuItem, *mygo.Window) { a.quit() }},
 	})
-	tray.OnClick(a.toggleFlyout)
+	// 托盘左键：单击弹出玻璃弹出层，双击（450ms 内连点）开关主界面。
+	// 托盘每次点击都发一次 OnClick（双击连发两次），按时间间隔自行识别
+	// 双击；回调可能在后台 goroutine，统一切回主线程。
+	var lastTrayClick time.Time
+	var trayClickMu sync.Mutex
+	tray.OnClick(func() {
+		trayClickMu.Lock()
+		dbl := !lastTrayClick.IsZero() && time.Since(lastTrayClick) < 450*time.Millisecond
+		lastTrayClick = time.Now()
+		trayClickMu.Unlock()
+		if dbl {
+			mygo.RunOnMain(a.onTrayDouble)
+			return
+		}
+		mygo.RunOnMain(a.toggleFlyout)
+	})
 	tray.OnRightClick(func() {
 		if a.flyout != nil {
 			a.closeFlyout()
@@ -1901,6 +2046,23 @@ func (a *app) setupTray() {
 	})
 	mygo.App.OnWillQuit(func(*mygo.QuitEvent) { tray.Destroy() })
 
+	// 调试钩子：MYGO_DEBUG_OPEN_SETTINGS=1 启动 3 秒后自动打开设置窗口
+	// 供截图/验收（普通用户不受影响）。
+	if os.Getenv("MYGO_DEBUG_OPEN_SETTINGS") != "" {
+		time.AfterFunc(3*time.Second, func() {
+			if !a.quitting {
+				mygo.RunOnMain(a.openSettings)
+			}
+		})
+	}
+	// e2e 钩子：MYGO_DEBUG_TRAY_DBL=1 启动 5 秒后模拟托盘双击（开关主界面）。
+	if os.Getenv("MYGO_DEBUG_TRAY_DBL") != "" {
+		time.AfterFunc(5*time.Second, func() {
+			if !a.quitting {
+				mygo.RunOnMain(a.onTrayDouble)
+			}
+		})
+	}
 	// e2e 钩子：自动弹出托盘面板供截图验证（仅 e2e 构建且环境变量置位）。
 	if demoFlyoutOnStart {
 		time.AfterFunc(3*time.Second, func() {
@@ -1911,59 +2073,23 @@ func (a *app) setupTray() {
 	}
 }
 
-// initFileLog 把日志写到可执行文件旁的 deepseek-debug.log。文件写手必须
-// 排在 stderr 前面：Windows GUI 进程没有控制台，os.Stderr 的写入会失败，
-// 而 io.MultiWriter 遇到第一个错误就停止——stderr 在前时文件永远是空的。
-func initFileLog() {
-	exe, err := os.Executable()
-	if err != nil {
-		return
-	}
-	lf, err := os.OpenFile(filepath.Join(filepath.Dir(exe), "deepseek-debug.log"),
-		os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
-	if err != nil {
-		return
-	}
-	log.SetOutput(io.MultiWriter(lf, os.Stderr))
-	log.Printf("---- 启动 %s %s %s/%s ----", appTitle, appVersion, runtime.GOOS, runtime.GOARCH)
-}
-
-// webview2Present 检测 WebView2 运行时是否还在：删除 Edge 的清理工具
-// 常把它一并移除，依赖它的应用会整体白屏。
-func webview2Present() bool {
-	for _, dir := range []string{
-		`C:\Program Files (x86)\Microsoft\EdgeWebView\Application`,
-		`C:\Program Files\Microsoft\EdgeWebView\Application`,
-	} {
-		if _, err := os.Stat(dir); err == nil {
-			return true
-		}
-	}
-	return false
-}
-
 func main() {
-	if runtime.GOOS == "windows" {
-		// 诊断日志只在 Windows 端开：mac 发行版保持干净。Windows 发行
-		// 版没有控制台，出问题时靠 exe 旁的 deepseek-debug.log 诊断。
-		initFileLog()
-	}
-	if runtime.GOOS == "windows" && os.Getenv("WEBVIEW2_USER_DATA_FOLDER") == "" {
-		// WebView2 要一个可写的数据目录，默认位置可能无权限（如
-		// Program Files），引擎会静默不启动。显式指到 LOCALAPPDATA。
-		if la := os.Getenv("LOCALAPPDATA"); la != "" {
-			udf := filepath.Join(la, "DeepSeek", "WebView2")
-			_ = os.MkdirAll(udf, 0o755)
-			_ = os.Setenv("WEBVIEW2_USER_DATA_FOLDER", udf)
-			log.Printf("WebView2 数据目录: %s", udf)
-		}
-	}
+	log.Printf("---- 启动 %s %s %s/%s ----", appTitle, appVersion, runtime.GOOS, runtime.GOARCH)
 	a := &app{}
 	loadState()
 	mygo.App.SetMenu(a.menu())
 	mygo.App.WhenReady(func() {
 		a.startWindow()
 		a.setupTray()
+		// e2e 钩子：MYGO_DEBUG_HOTKEY=Ctrl+Alt+Shift+F12 用指定组合验证注册路径。
+		if v := os.Getenv("MYGO_DEBUG_HOTKEY"); v != "" {
+			stateMu.Lock()
+			state.Settings.GlobalHotkey = v
+			stateMu.Unlock()
+		}
+		if err := a.applyGlobalHotkey(); err != nil {
+			log.Printf("全局快捷键注册失败: %v", err)
+		}
 
 		// 点击 Dock 图标时：若无可见窗口则重新显示（隐藏驻留后回来）。
 		mygo.App.OnActivate(func(hasVisibleWindows bool) {
