@@ -422,6 +422,33 @@ const glassScript = `(function () {
     clearWriting();
     rebuildPseudo();
   }
+  // periodicPass 全页重走一遍，但走增量管道分批消化（400/批、批间 60ms）
+  // ——旧版 sweep() 一口气同步处理全页几千元素，每 90 秒/每次主题切换都造
+  // 成一次主线程卡顿尖峰。增量统计是「减旧加新」语义，分批重走同样正确；
+  // 逐元素撤 data 伪元素标记已保证伪元素读到真实色，不再需要整表撤规则。
+  window.__mygoPeriodicPass = periodicPass;
+  function periodicPass() {
+    var els = document.querySelectorAll('html, body, body *');
+    var i = 0;
+    (function step() {
+      if (strength <= 0) return;
+      var batch = [];
+      for (var n = 0; i < els.length && n < 400; n++, i++) batch.push(els[i]);
+      try {
+        processBatch(batch);
+      } catch (e) {
+        if (!stats.err) stats.err = String(e);
+      }
+      clearWriting();
+      if (i < els.length) {
+        setTimeout(step, 60);
+      } else {
+        rebuildPseudo();
+        updateVeil();
+      }
+    })();
+  }
+
   function markDrag() {
     // 顶部拖拽条：只有「顶部附近的窄条」（top≤8、高≤64、宽≥90%）能拖动
     // 窗口，其余区域交还页面（可选中文字）。关键坑：SPA 骨架期的小容器
@@ -562,7 +589,7 @@ const glassScript = `(function () {
     // 密集收敛：页面主题落地时机不受控（React 渐进重绘），多跑几轮
     // 覆盖延迟落地；每轮改色都是瞬时的（元素过渡已禁）。
     [0, 80, 200, 450, 900, 1500, 2400].forEach(function (d) {
-      setTimeout(run, d);
+      setTimeout(d <= 0 ? run : periodicPass, d);
     });
     window.__mygoGlassBurstT = setTimeout(function () {
       try {
@@ -777,8 +804,8 @@ const glassScript = `(function () {
     childList: true, subtree: true,
     attributes: true, attributeFilter: ['class', 'style']
   });
-  // 兜底：每 90 秒全量校正一次（覆盖漏网变化）；日常零全扫。
-  setInterval(run, 90000);
+  // 兜底：每 90 秒分批校正一次（覆盖漏网变化）；日常零全扫、零卡顿尖峰。
+  setInterval(periodicPass, 90000);
 })()`
 
 // glassDebugScript 仅在 MYGO_DEBUG_GLASS 置位时附加：把玻璃注入的运行
@@ -1706,6 +1733,10 @@ func (a *app) startWindow() {
 
 	// 调试探针：MYGO_DEBUG_GLASS 置位时把页面状态打到日志。
 	if os.Getenv("MYGO_DEBUG_GLASS") != "" {
+		time.AfterFunc(3500*time.Millisecond, func() {
+			s, _ := p.Eval(`(function(){ try { window.__mygoPeriodicPass(); return "pp-ok"; } catch(e) { return "pp-err:" + e; } })()`)
+			fmt.Println("GLASS_PP:", s)
+		})
 		dump := func(tag string) {
 			res, err := p.Eval(`JSON.stringify((() => { const c = document.querySelector('[data-mygo-composer]'); const sc = window.__mygoScrollEl; const dist = sc ? sc.scrollHeight - sc.scrollTop - sc.clientHeight : document.documentElement.scrollHeight - window.scrollY - window.innerHeight; return {compact: document.documentElement.hasAttribute('data-mygo-compact'), h: c ? Math.round(c.getBoundingClientRect().height) : -1, dist: Math.round(dist)}; })())`)
 			log.Printf("GLASS_COMPACT_%s: err=%v res=%v", tag, err, res)
