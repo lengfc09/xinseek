@@ -30,6 +30,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1116,6 +1117,8 @@ type app struct {
 	hotkeyErr  string       // 全局快捷键注册失败的说明（设置界面显示）
 	hotkeyRec  bool         // 快捷键录制框是否处于录制中
 	quitting   bool         // 为 true 时放行窗口关闭（退出路径）
+	released   bool         // 主窗口已因隐藏超时释放（网页进程已销毁）
+	releaseT   *time.Timer  // 隐藏后的自动释放计时器
 }
 
 // ---------------- 窗口行为 ----------------
@@ -1123,16 +1126,16 @@ type app struct {
 // quit 退出应用：置 quitting 后走正常 Quit 流程。
 func (a *app) quit() {
 	a.quitting = true
+	if a.releaseT != nil {
+		a.releaseT.Stop()
+	}
 	mygo.App.Quit()
 }
 
 // toggleVisible 托盘/菜单「显示 DeepSeek」：有窗口则切换可见性，
 // 隐藏时呼出并聚焦。
 func (a *app) toggleVisible() {
-	if a.win == nil {
-		return
-	}
-	if a.win.IsVisible() {
+	if a.win != nil && !a.win.IsDestroyed() && a.win.IsVisible() {
 		a.hideToTray()
 	} else {
 		a.showWindow()
@@ -1145,7 +1148,46 @@ func (a *app) onTrayDouble() {
 		a.closeFlyout()
 	}
 	a.toggleVisible()
-	log.Printf("TRAY_DBL: visible=%v", a.win.IsVisible())
+	log.Printf("TRAY_DBL: win=%v visible=%v", a.win != nil, a.win != nil && a.win.IsVisible())
+}
+
+// releaseDelay 返回隐藏多久后自动释放主窗口（默认 10 分钟；e2e 可用
+// MYGO_DEBUG_RELEASE_MIN 覆盖，单位分钟）。
+func releaseDelay() time.Duration {
+	if v := os.Getenv("MYGO_DEBUG_RELEASE_MIN"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil && f > 0 {
+			return time.Duration(f * float64(time.Minute))
+		}
+	}
+	return 10 * time.Minute
+}
+
+// armRelease 安排隐藏超时后的自动释放；每次隐藏都重新计时。
+func (a *app) armRelease() {
+	if a.releaseT != nil {
+		a.releaseT.Stop()
+	}
+	a.releaseT = time.AfterFunc(releaseDelay(), func() {
+		mygo.RunOnMain(a.releaseWindow) // 统一切主线程，与窗口回调同线程
+	})
+}
+
+// releaseWindow 销毁隐藏中的主窗口：网页进程随窗口一起销毁，页面堆归还
+// 系统；托盘图标与主进程保留（壳内存）。再次显示时 startWindow 重建并
+// 重新载入（会话回到原对话；输入框草稿会丢）。
+func (a *app) releaseWindow() {
+	if a.quitting || a.win == nil || a.win.IsDestroyed() || a.win.IsVisible() {
+		return // 期间已显示/已退出，不释放
+	}
+	if a.flyout != nil {
+		a.closeFlyout()
+	}
+	a.released = true // OnWindowAllClosed 兜底据此不重建
+	a.win.Destroy()
+	a.win = nil
+	a.wv = nil
+	a.page = nil
+	log.Printf("主窗口已释放（网页进程随窗口销毁），再次显示时重建")
 }
 
 // hideToTray 隐藏窗口并摘掉 Dock 图标（accessory 模式），同时保持应用
@@ -1158,6 +1200,7 @@ func (a *app) hideToTray() {
 	}
 	a.win.Hide()
 	mygo.App.Dock.Hide()
+	a.armRelease() // 隐藏超过阈值自动释放窗口与网页进程
 	time.AfterFunc(150*time.Millisecond, func() {
 		if !a.quitting {
 			mygo.App.Focus()
@@ -1168,8 +1211,16 @@ func (a *app) hideToTray() {
 // showWindow 恢复 Dock 图标（regular 模式，mygo 会顺带激活应用）、
 // 显示窗口并聚焦。
 func (a *app) showWindow() {
-	if a.win == nil {
-		return
+	if a.releaseT != nil {
+		a.releaseT.Stop()
+		a.releaseT = nil
+	}
+	if a.win == nil || a.win.IsDestroyed() {
+		a.released = false
+		a.startWindow() // 重建窗口与网页（重新载入页面）
+		if a.win == nil {
+			return
+		}
 	}
 	mygo.App.Dock.Show()
 	if !a.win.IsVisible() {
@@ -2090,11 +2141,23 @@ func main() {
 		if err := a.applyGlobalHotkey(); err != nil {
 			log.Printf("全局快捷键注册失败: %v", err)
 		}
+		// e2e 钩子：MYGO_DEBUG_RELEASE_TEST=1 走「隐藏→释放→呼出」全周期
+		// （4s 隐藏、12s 显示，配合 MYGO_DEBUG_RELEASE_MIN=0.1 让 6s 释放）。
+		if os.Getenv("MYGO_DEBUG_RELEASE_TEST") != "" {
+			time.AfterFunc(4*time.Second, func() {
+				log.Printf("RELEASE_TEST: 隐藏窗口")
+				mygo.RunOnMain(a.hideToTray)
+			})
+			time.AfterFunc(20*time.Second, func() {
+				log.Printf("RELEASE_TEST: 呼出窗口")
+				mygo.RunOnMain(a.showWindow)
+			})
+		}
 
 		// 点击 Dock 图标时：若无可见窗口则重新显示（隐藏驻留后回来）。
 		mygo.App.OnActivate(func(hasVisibleWindows bool) {
-			if !hasVisibleWindows && a.win != nil {
-				a.showWindow()
+			if !hasVisibleWindows {
+				a.showWindow() // 释放后（窗口已销毁）也走重建
 			}
 		})
 
@@ -2102,6 +2165,11 @@ func main() {
 		// 退出应用——mygo 默认最后一个窗口关闭即退出。
 		mygo.App.OnWindowAllClosed(func() {
 			if a.quitting {
+				return
+			}
+			if a.released {
+				// 主动释放：不重建，等用户再次显示时重建。
+				log.Printf("全部窗口已关闭（主动释放），不重建")
 				return
 			}
 			log.Printf("全部窗口已关闭，重建主窗口")
