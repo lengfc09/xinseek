@@ -44,7 +44,7 @@ var trayIconPNG []byte
 
 const (
 	appTitle    = "DeepSeek"
-	appVersion  = "0.2.0"
+	appVersion  = "0.2.1"
 	deepseekURL = "https://chat.deepseek.com/"
 	titleBarH   = 34 // inset 标题栏高度（紧凑）
 	maxRecent   = 8  // 最近会话条数上限
